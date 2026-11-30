@@ -423,6 +423,8 @@ impl Controller {
 
     /// Send the soft key and wait up to 20 s for the unit in download mode.
     fn soft_key(&self, unit: crate::midi::MidiUnit, chosen: bool) -> Result<(), Error> {
+        // (only a device that shows up after the message is this unit: one already in download mode is another)
+        let before = find_devices();
         unit.soft_key().map_err(Error::Io)?;
         self.log(format!("Sent the {} the download-mode message over USB MIDI; waiting for it", unit.name));
         self.with(|s| {
@@ -432,7 +434,7 @@ impl Controller {
         // (the scan is paused while this runs: it connects once we return)
         for _ in 0..40 {
             std::thread::sleep(Duration::from_millis(500));
-            if !find_devices().is_empty() {
+            if find_devices().iter().any(|d| !before.contains(d)) {
                 if chosen {
                     crate::midi::remember(&unit.name);
                 }

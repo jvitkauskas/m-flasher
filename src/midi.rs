@@ -93,18 +93,12 @@ pub fn other_ports() -> Vec<MidiUnit> {
 /// aside), else, unless `exact`, the only one whose name contains it. Refused
 /// when two ports are called the same: which device each is can't be told.
 pub fn port_named(name: &str, exact: bool) -> Result<MidiUnit, String> {
-    let want = name.trim().to_ascii_lowercase();
-    if want.is_empty() {
+    if name.trim().is_empty() {
         return Err("no MIDI port named: give its name".into());
     }
     let mut all: Vec<MidiUnit> = sys::ports().into_iter().map(|(name, port)| MidiUnit { name, port }).collect();
     let listed = |all: &[MidiUnit]| all.iter().map(|u| format!("\"{}\"", u.name)).collect::<Vec<_>>().join(", ");
-    let same: Vec<usize> = (0..all.len()).filter(|&i| all[i].name.to_ascii_lowercase() == want).collect();
-    let found: Vec<usize> = if same.is_empty() && !exact {
-        (0..all.len()).filter(|&i| all[i].name.to_ascii_lowercase().contains(&want)).collect()
-    } else {
-        same.clone()
-    };
+    let (same, found) = named(&all.iter().map(|u| u.name.clone()).collect::<Vec<_>>(), name, exact);
     match found.as_slice() {
         [i] => Ok(all.swap_remove(*i)),
         [] if all.is_empty() => Err("no MIDI output port found".into()),
@@ -113,6 +107,21 @@ pub fn port_named(name: &str, exact: bool) -> Result<MidiUnit, String> {
         _ if !same.is_empty() => Err(format!("{} MIDI output ports are called \"{name}\": connect only the unit", found.len())),
         _ => Err(format!("more than one MIDI output port matches \"{name}\": give its whole name; the ports: {}", listed(&all))),
     }
+}
+
+/// Which of `names` are called exactly `name` (letter case aside), and which
+/// match it: those, else, unless `exact`, the ones whose name contains it.
+/// The name is compared as given, spaces included, as a port's name can begin
+/// or end with one.
+fn named(names: &[String], name: &str, exact: bool) -> (Vec<usize>, Vec<usize>) {
+    let want = name.to_ascii_lowercase();
+    let same: Vec<usize> = (0..names.len()).filter(|&i| names[i].to_ascii_lowercase() == want).collect();
+    let found = if same.is_empty() && !exact {
+        (0..names.len()).filter(|&i| names[i].to_ascii_lowercase().contains(&want)).collect()
+    } else {
+        same.clone()
+    };
+    (same, found)
 }
 
 /// Take this port for a unit from now on (it showed up in download mode when
@@ -570,6 +579,16 @@ mod tests {
     #[test]
     fn a_port_is_named_by_something() {
         assert!(port_named("", false).is_err() && port_named("  ", true).is_err());
+    }
+
+    #[test]
+    fn a_port_name_is_compared_as_given() {
+        let p = names(&["Caravel ", "Caravel", "Caravel Pro"]);
+        assert_eq!(named(&p, "Caravel ", true).1, vec![0], "the trailing space is part of the name");
+        assert_eq!(named(&p, "caravel", true).1, vec![1]);
+        assert!(named(&p, " Caravel", true).1.is_empty());
+        assert!(named(&p, "Caravel P", true).1.is_empty(), "the window takes whole names only");
+        assert_eq!(named(&p, "Pro", false).1, vec![2], "the command line takes a part of one");
     }
 
     #[test]
