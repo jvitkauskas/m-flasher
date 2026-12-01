@@ -325,7 +325,7 @@ impl<S: Scsi> Connection<S> {
                     return Ok(());
                 }
                 Ok(_) => format!("unexpected answer to command 0x{JUMP:04x}"),
-                Err(ScsiError::NeedsAdmin(e)) => return Err(ScsiError::NeedsAdmin(e)),
+                Err(e @ (ScsiError::NeedsAdmin(_) | ScsiError::InUse)) => return Err(e),
                 Err(ScsiError::Failed(e) | ScsiError::Refused(e)) => e,
             };
             std::thread::sleep(std::time::Duration::from_millis(250 * attempt as u64));
