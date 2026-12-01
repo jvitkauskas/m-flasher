@@ -96,6 +96,7 @@ fn prompt(s: &Shared) -> String {
     let n_done = s.marks.values().filter(|m| matches!(m, Mark::Written | Mark::Verified)).count();
     match (&s.device, s.phase) {
         (None, Phase::Connecting) => "DO NOT UNPLUG OR SWITCH OFF".into(),
+        (None, Phase::InUse) => "THE UNIT IS IN USE BY ANOTHER PROGRAM".into(),
         (None, _) if s.multiple => "CONNECT ONLY ONE UNIT".into(),
         (None, _) if s.midi.is_some() => format!("{} RUNNING · PRESS DOWNLOAD MODE", s.midi.clone().unwrap_or_default().to_uppercase()),
         (None, _) => "HOLD SEQ REC (SMK-37) OR REC (FM-1) WHILE SWITCHING ON".into(),
@@ -207,6 +208,7 @@ impl eframe::App for App {
             Some(d) => (d.model.replace(" (probably)", "").to_uppercase(),
                         if d.certain { "USB CONNECTED · DOWNLOAD MODE".to_string() } else { "MODEL NOT CERTAIN · CHECK BELOW".into() },
                         "FLASH 1 MiB".to_string()),
+            None if st.phase == Phase::InUse => ("UNIT IN USE".into(), "USB CONNECTED · DOWNLOAD MODE".into(), "USB".into()),
             None if st.phase == Phase::Connecting => ("READING".into(), "FLASH READ · CHECKING".into(), format!("{}%", (st.pct * 100.0) as u32)),
             None => ("NO UNIT".into(), if st.multiple { "MORE THAN ONE UNIT".into() } else { "WAITING FOR DOWNLOAD MODE".into() }, "USB".into()),
         };
