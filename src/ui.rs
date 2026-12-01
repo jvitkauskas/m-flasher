@@ -458,7 +458,7 @@ impl eframe::App for App {
         }
     }
 
-    fn ui(&mut self, ui: &mut egui::Ui, _frame: &mut eframe::Frame) {
+    fn ui(&mut self, ui: &mut egui::Ui, frame: &mut eframe::Frame) {
         let st = self.ctl.snapshot();
         let ctx = ui.ctx().clone();
         let (pointer_clicked, non_pointer_input) = ctx.input(|input| {
@@ -505,7 +505,8 @@ impl eframe::App for App {
                 self.last_input_was_pointer,
             );
         }
-        let active = !modal && !busy; // clicks allowed
+        let picking = self.ctl.picking();
+        let active = !modal && !busy && !picking; // clicks allowed
         let button = |id: &str, label: &str, r: Rect, enabled: bool| {
             accessible_control(ui, r, id, WidgetType::Button, label, ControlState { enabled, exposed: !modal }, None)
         };
@@ -728,6 +729,7 @@ impl eframe::App for App {
                 None,
             );
             key(p, br, false, response.hovered() && active, !active, response.has_focus());
+            let button = if picking && button == "CHOOSE FILE" { "CHOOSING…" } else { button };
             p.text(801.0, 674.0, Align2::CENTER_CENTER, button, "cond", 18.0, KEYINK, 1.6);
             response.clicked()
         };
@@ -799,7 +801,7 @@ impl eframe::App for App {
             }
             (_, Mode::Restore) => {
                 if file_row(&p, "BACKUP FILE", st.file(FileKind::Restore), "CHOOSE FILE", "chooserestore") {
-                    self.ctl.choose_file(FileKind::Restore);
+                    self.ctl.choose_file(FileKind::Restore, rfd::FileDialog::new().set_parent(frame));
                 }
                 let chosen = st.file(FileKind::Restore);
                 for (i, b) in st.backups.iter().take(2).enumerate() {
@@ -845,7 +847,7 @@ impl eframe::App for App {
             }
             (_, Mode::Firmware) => {
                 if file_row(&p, "FIRMWARE FILE", st.file(FileKind::Firmware), "CHOOSE FILE", "choosefw") {
-                    self.ctl.choose_file(FileKind::Firmware);
+                    self.ctl.choose_file(FileKind::Firmware, rfd::FileDialog::new().set_parent(frame));
                 }
                 p.text(56.0, 743.0, Align2::LEFT_CENTER, "The unit's bootloader is kept. To change it, use FLASH BOOTLOADER.", "plex", 14.0, DIM, 0.0);
                 p.text(56.0, 772.0, Align2::LEFT_CENTER, &auto_line, "tech", 13.5, LAV, 2.0);
@@ -902,9 +904,9 @@ impl eframe::App for App {
                         let accessible_label = format!("{choose_label}. {value_label}: {txt}");
                         let response = key_button("choosebootfile", &accessible_label, br, active);
                         key(&p, br, false, response.hovered() && active, !active, response.has_focus());
-                        p.text(801.0, 727.0, Align2::CENTER_CENTER, "CHOOSE FILE", "cond", 18.0, KEYINK, 1.6);
+                        p.text(801.0, 727.0, Align2::CENTER_CENTER, if picking { "CHOOSING…" } else { "CHOOSE FILE" }, "cond", 18.0, KEYINK, 1.6);
                         if response.clicked() {
-                            self.ctl.choose_file(kind);
+                            self.ctl.choose_file(kind, rfd::FileDialog::new().set_parent(frame));
                         }
                     }
                 }
