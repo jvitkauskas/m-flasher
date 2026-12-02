@@ -5,10 +5,13 @@
 use crate::controller::{AlertKind, BootSource, Controller, FileKind, Mark, Mode, Phase, PlanKind, Shared, Stage};
 use crate::sectormap::{Region, region_ranges};
 use eframe::egui::{
-    self, Align2, Color32, CornerRadius, FontFamily, FontId, Mesh, Pos2, Rect, Sense,
-    Shape, Stroke, StrokeKind, TextureHandle, TextureOptions, TextureWrapMode, pos2, vec2,
+    self, Align2, Color32, CornerRadius, FontFamily, FontId, Mesh, Pos2, Rect, Response,
+    Sense, Shape, Stroke, StrokeKind, TextureHandle, TextureOptions, TextureWrapMode,
+    WidgetInfo, WidgetType, pos2, vec2,
 };
+use eframe::egui::text::{LayoutJob, TextFormat};
 use std::cell::RefCell;
+use std::{fmt::Debug, hash::Hash};
 
 const W: f32 = 1536.0;
 const H: f32 = 1024.0;
@@ -70,6 +73,9 @@ pub struct App {
     review_when_planned: bool,
     /// The port chosen in the Port dialog.
     port_pick: String,
+    /// The dialog whose accessible text received focus. This prevents focus
+    /// from being pulled back from its buttons on every frame.
+    focused_dialog: Option<String>,
     fonts: crate::fonts::Fonts,
 }
 
@@ -86,8 +92,148 @@ impl App {
         fonts.install(&cc.egui_ctx);
         // MFLASHER_DIALOG=about opens the About dialog at start (for screenshots)
         let dialog = if std::env::var("MFLASHER_DIALOG").as_deref() == Ok("about") { Dialog::About } else { Dialog::None };
-        App { ctl: Controller::new(cc.egui_ctx.clone()), dialog, noise: None, nudged: f64::NEG_INFINITY, review_when_planned: false,
-              port_pick: String::new(), fonts }
+        App {
+            ctl: Controller::new(cc.egui_ctx.clone()),
+            dialog,
+            noise: None,
+            nudged: f64::NEG_INFINITY,
+            review_when_planned: false,
+            port_pick: String::new(),
+            focused_dialog: None,
+            fonts,
+        }
+    }
+}
+
+/// A custom-painted control with the semantics expected by the platform's
+/// accessibility API. `Sense::click` also gives it Tab focus and lets egui
+/// turn Enter, Space and an AccessKit click action into `Response::clicked`.
+fn accessible_control(
+    ui: &egui::Ui,
+    rect: Rect,
+    id: impl Hash + Debug,
+    typ: WidgetType,
+    label: impl Into<String>,
+    enabled: bool,
+    selected: Option<bool>,
+) -> Response {
+    let response = ui.interact(rect, ui.id().with(id), if enabled { Sense::click() } else { Sense::hover() });
+    let label = label.into();
+    response.widget_info(|| match selected {
+        Some(selected) => WidgetInfo::selected(typ, enabled, selected, &label),
+        None => WidgetInfo::labeled(typ, enabled, &label),
+    });
+    if response.has_focus() {
+        ui.painter().rect_stroke(
+            rect.expand(3.0),
+            CornerRadius::same(3),
+            Stroke::new(2.0, INK),
+            StrokeKind::Outside,
+        );
+    }
+    response
+}
+
+/// Expose custom-painted text as one concise item instead of one node per
+/// visual line. Important changing text can be made a polite live region.
+fn accessible_text(ui: &egui::Ui, rect: Rect, id: impl Hash + Debug, text: impl Into<String>, live: bool) -> Response {
+    let response = ui.interact(rect, ui.id().with(id), Sense::focusable_noninteractive());
+    let text = text.into();
+    response.widget_info(|| WidgetInfo::labeled(WidgetType::Label, true, &text));
+    if live {
+        ui.ctx().accesskit_node_builder(response.id, |node| node.set_live(egui::accesskit::Live::Polite));
+    }
+    if response.has_focus() {
+        ui.painter().rect_stroke(
+            rect.expand(3.0),
+            CornerRadius::same(3),
+            Stroke::new(2.0, LAV),
+            StrokeKind::Outside,
+        );
+    }
+    response
+}
+
+/// A real multiline text control gives screen readers the text ranges and
+/// line boundaries they need for cursor navigation. The immutable `&str`
+/// buffer keeps it read-only while still allowing selection and copying.
+fn accessible_readonly_text(
+    ui: &mut egui::Ui,
+    rect: Rect,
+    id: impl Hash + Debug,
+    label: &str,
+    text: &str,
+    font: FontId,
+) -> Response {
+    let id = ui.id().with(id);
+    let mut buffer = text;
+    let mut layouter = |ui: &egui::Ui, text: &dyn egui::TextBuffer, wrap_width: f32| {
+        let mut job = LayoutJob::default();
+        job.wrap.max_width = wrap_width;
+        for line in text.as_str().split_inclusive('\n') {
+            let color = if line.contains("Refused") || line.contains("error") || line.contains("gone") {
+                WARN
+            } else {
+                hex(0xcfeee2)
+            };
+            job.append(
+                line,
+                0.0,
+                TextFormat {
+                    font_id: font.clone(),
+                    line_height: Some(font.size * 19.0 / 13.0),
+                    color,
+                    ..Default::default()
+                },
+            );
+        }
+        ui.fonts_mut(|fonts| fonts.layout_job(job))
+    };
+    let response = ui.put(
+        rect,
+        egui::TextEdit::multiline(&mut buffer)
+            .id(id)
+            .font(font.clone())
+            .layouter(&mut layouter)
+            .desired_width(rect.width())
+            .desired_rows(4)
+            .frame(egui::Frame::NONE),
+    );
+    ui.ctx().accesskit_node_builder(response.id, |node| {
+        node.set_label(label);
+        node.set_read_only();
+    });
+    if response.has_focus() {
+        ui.painter().rect_stroke(
+            rect.expand(3.0),
+            CornerRadius::same(3),
+            Stroke::new(2.0, LAV),
+            StrokeKind::Outside,
+        );
+    }
+    response
+}
+
+fn accessible_progress(ui: &egui::Ui, rect: Rect, value: f32, label: impl Into<String>) {
+    let response = ui.interact(rect, ui.id().with("transfer-progress"), Sense::focusable_noninteractive());
+    let label = label.into();
+    let percent = f64::from(value.clamp(0.0, 1.0) * 100.0);
+    response.widget_info(|| {
+        let mut info = WidgetInfo::labeled(WidgetType::ProgressIndicator, true, &label);
+        info.value = Some(percent);
+        info
+    });
+    ui.ctx().accesskit_node_builder(response.id, |node| {
+        node.set_min_numeric_value(0.0);
+        node.set_max_numeric_value(100.0);
+    });
+    if response.has_focus() {
+        ui.painter().rect_stroke(
+            rect.expand(3.0),
+            CornerRadius::same(3),
+            Stroke::new(2.0, LAV),
+            StrokeKind::Outside,
+        );
     }
 }
 
@@ -158,9 +304,8 @@ impl eframe::App for App {
         }
         let modal = self.dialog != Dialog::None || st.alert.is_some() || st.suggest_boot.is_some();
         let active = !modal && !busy; // clicks allowed
-        let clicked = |id: &str, r: Rect| -> (bool, bool) {
-            let resp = ui.interact(r, ui.id().with(id), Sense::click());
-            (resp.clicked(), resp.hovered())
+        let button = |id: &str, label: &str, r: Rect, enabled: bool| {
+            accessible_control(ui, r, id, WidgetType::Button, label, enabled, None)
         };
 
         // ---- background ----
@@ -180,10 +325,10 @@ impl eframe::App for App {
         let aw = p.text(1420.0, 80.0, Align2::RIGHT_CENTER, "ABOUT", "tech", 17.0, hex(0xa9d8e6), 2.0);
         p.text(1420.0 - aw - 14.0, 80.0, Align2::RIGHT_CENTER, "|", "tech", 17.0, LAVLINE, 0.0);
         let bw = p.text(1420.0 - aw - 34.0, 80.0, Align2::RIGHT_CENTER, "BACKUPS", "tech", 17.0, hex(0xa9d8e6), 2.0);
-        if clicked("about", board.r(1420.0 - aw, 68.0, aw, 24.0)).0 && !modal {
+        if button("about", "About M-Flasher", board.r(1420.0 - aw, 68.0, aw, 24.0), !modal).clicked() {
             self.dialog = Dialog::About;
         }
-        if clicked("backups", board.r(1420.0 - aw - 34.0 - bw, 68.0, bw, 24.0)).0 && !modal {
+        if button("backups", "Open backups folder", board.r(1420.0 - aw - 34.0 - bw, 68.0, bw, 24.0), !modal).clicked() {
             self.ctl.open_backups();
         }
         p.hline(36.0, 1500.0, 128.0, LAVLINE);
@@ -235,6 +380,30 @@ impl eframe::App for App {
         }
         ctx.request_repaint_after(std::time::Duration::from_millis(500));
 
+        let device_summary = match dev {
+            Some(d) => format!(
+                "Connected device. Model: {}. Firmware: {}. Firmware check: {}. Bootloader: {}. Flash chip: {}. Chip key: {}",
+                d.model, d.firmware, d.app, d.bootloader, d.flash, d.chip_key
+            ),
+            None if st.phase == Phase::Connecting => "Connecting to device".to_string(),
+            None if st.multiple => "More than one device found".to_string(),
+            None if let Some(name) = &st.midi => format!("{name} is running over USB MIDI"),
+            None => "No device connected".to_string(),
+        };
+        if !modal {
+            accessible_text(ui, board.r(62.0, 173.0, 805.0, 142.0), "device-summary", device_summary, false);
+        }
+        let spoken_status = match (st.phase, st.mode, st.stage[2], st.stage[3]) {
+            (Phase::Working, Mode::Backup, _, _) => "Saving full backup. Do not unplug or switch off".to_string(),
+            (Phase::Working, _, Stage::Idle, _) => "Saving a backup before writing. Do not unplug or switch off".to_string(),
+            (Phase::Working, _, _, Stage::Active) => "Verifying. Do not unplug or switch off".to_string(),
+            (Phase::Working, _, _, _) => "Writing. Do not unplug or switch off".to_string(),
+            _ => line.clone(),
+        };
+        if !modal {
+            accessible_text(ui, board.r(76.0, 323.0, 784.0, 28.0), "device-status", spoken_status, true);
+        }
+
         // ---- device info ----
         p.label(38.0, 388.0, "DEVICE INFO", Some(891.0));
         let dash = "–".to_string();
@@ -263,12 +432,12 @@ impl eframe::App for App {
         if let Some(d) = dev {
             if !d.certain {
                 let r = board.r(48.0, 400.0, 400.0, 26.0);
-                let (c, h) = clicked("model", r);
-                if h && active {
+                let response = button("model", "Choose device model", r, active);
+                if response.hovered() && active {
                     painter.rect_stroke(r, CornerRadius::ZERO, Stroke::new(s, WARN), StrokeKind::Inside);
                 }
                 p.text(440.0, 413.0, Align2::RIGHT_CENTER, "CHOOSE ▸", "tech", 12.0, WARN, 1.0);
-                if c && active {
+                if response.clicked() {
                     self.dialog = Dialog::Model;
                 }
             }
@@ -286,17 +455,18 @@ impl eframe::App for App {
         for (i, (mode, t1, t2, icon)) in keys.iter().enumerate() {
             let x = 38.0 + i as f32 * (kw + 14.0);
             let r = board.r(x, 524.0, kw, 72.0);
-            let (c, h) = clicked(&format!("op{i}"), r); // ids must be unique: two keys say FULL FLASH
             let on = dev.is_some() && st.mode == *mode;
             let enabled = dev.is_some() && active;
-            key(&p, r, on, h && enabled, !enabled && !on);
+            let label = format!("{t1} {t2}");
+            let response = accessible_control(ui, r, format!("op{i}"), WidgetType::RadioButton, label, enabled, Some(on));
+            key(&p, r, on, response.hovered() && enabled, !enabled && !on);
             draw_icon(&p, *icon, x + 22.0, 543.0, 34.0, KEYINK);
             p.text(x + 70.0, 549.0, Align2::LEFT_CENTER, t1, "cond", 21.0, KEYINK, 1.6);
             p.text(x + 70.0, 571.0, Align2::LEFT_CENTER, t2, "cond", 21.0, KEYINK, 1.6);
             led(&p, board.p(x + kw - 18.0, 542.0), on);
-            if c && enabled {
+            if response.clicked() {
                 self.ctl.select_mode(*mode);
-            } else if c && !modal {
+            } else if response.hovered() && !modal && ui.input(|i| i.pointer.primary_clicked()) {
                 self.nudged = now;
             }
         }
@@ -319,10 +489,10 @@ impl eframe::App for App {
             let (txt, col) = match value { Some(v) => (v, INK), None => ("no file chosen".into(), hex(0x5c534d)) };
             p.text_fit(214.0, 674.0, &txt, "plex", 17.0, 490.0, col, 0.0);
             let br = board.r(728.0, 655.0, 146.0, 38.0);
-            let (c, h) = clicked(id, br);
-            key(p, br, false, h && active, !active);
+            let response = accessible_control(ui, br, id, WidgetType::Button, button, active, None);
+            key(p, br, false, response.hovered() && active, !active);
             p.text(801.0, 674.0, Align2::CENTER_CENTER, button, "cond", 18.0, KEYINK, 1.6);
-            c && active
+            response.clicked()
         };
         let auto_line = match &st.backup_saved {
             Some(n) => format!("AUTO BACKUP SAVED · {n}"),
@@ -363,13 +533,13 @@ impl eframe::App for App {
                     if other && i == 1 {
                         let w = p.measure(b, "tech", 15.5, 0.0);
                         let r = board.r(350.0, y - step / 2.0, w + 20.0, step);
-                        let (c, h) = clicked("otherport", r);
-                        if h && active {
+                        let response = button("otherport", "Choose the unit's MIDI port", r, active);
+                        if response.hovered() && active {
                             painter.rect_stroke(r, CornerRadius::ZERO, Stroke::new(s, MINT), StrokeKind::Inside);
                         }
                         p.text(360.0, y, Align2::LEFT_CENTER, b, "tech", 15.5, MINT, 0.0);
                         p.hline(360.0, 360.0 + w, y + 9.0, MINT);
-                        if c && active {
+                        if response.clicked() {
                             if !st.other_midi.contains(&self.port_pick) {
                                 self.port_pick = st.other_midi[0].clone();
                             }
@@ -398,19 +568,20 @@ impl eframe::App for App {
                 for (i, b) in st.backups.iter().take(2).enumerate() {
                     let y = 706.0 + i as f32 * 20.0;
                     let r = board.r(50.0, y - 10.0, 820.0, 20.0);
-                    let (c, h) = clicked(&b.name, r);
                     let sel = chosen.as_deref() == Some(b.name.as_str());
-                    if h && active {
+                    let label = format!("Backup {}, {}, firmware {}", b.name, b.time, b.firmware);
+                    let response = accessible_control(ui, r, ("backup", &b.name), WidgetType::RadioButton, label, active, Some(sel));
+                    if response.hovered() && active {
                         p.rect(r, hex(0x312a26));
                     }
-                    if sel || (h && active) {
+                    if sel || (response.hovered() && active) {
                         p.rect(board.r(50.0, y - 10.0, 2.0, 20.0), MINT);
                     }
                     let col = if sel { MINT } else { INK };
                     p.text(58.0, y, Align2::LEFT_CENTER, &b.name, "plex", 14.0, col, 0.0);
                     p.text(370.0, y, Align2::LEFT_CENTER, &b.time, "plex", 14.0, DIM, 0.0);
                     p.text_fit(530.0, y, &b.firmware, "plex", 14.0, 330.0, DIM, 0.0);
-                    if c && active {
+                    if response.clicked() {
                         self.ctl.pick_backup(b.path.clone());
                     }
                 }
@@ -437,10 +608,11 @@ impl eframe::App for App {
                 for (src, t) in opts.iter() {
                     let w = t.len() as f32 * 9.5 + 36.0;
                     let r = board.r(x, 655.0, w, 38.0);
-                    let (c, h) = clicked(t, r);
-                    key(&p, r, st.boot_source == *src, h && active, !active);
+                    let selected = st.boot_source == *src;
+                    let response = accessible_control(ui, r, ("boot-source", t), WidgetType::RadioButton, t, active, Some(selected));
+                    key(&p, r, selected, response.hovered() && active, !active);
                     p.text(x + w / 2.0, 674.0, Align2::CENTER_CENTER, t, "cond", 17.0, KEYINK, 1.4);
-                    if c && active {
+                    if response.clicked() {
                         self.ctl.set_boot_source(*src);
                     }
                     x += w + 10.0;
@@ -461,10 +633,10 @@ impl eframe::App for App {
                         let (txt, col) = match v { Some(v) => (v, INK), None => ("no file chosen".into(), hex(0x5c534d)) };
                         p.text_fit(214.0, 727.0, &txt, "plex", 17.0, 490.0, col, 0.0);
                         let br = board.r(728.0, 708.0, 146.0, 38.0);
-                        let (c, h) = clicked("choosebootfile", br);
-                        key(&p, br, false, h && active, !active);
+                        let response = button("choosebootfile", "Choose bootloader file", br, active);
+                        key(&p, br, false, response.hovered() && active, !active);
                         p.text(801.0, 727.0, Align2::CENTER_CENTER, "CHOOSE FILE", "cond", 18.0, KEYINK, 1.6);
-                        if c && active {
+                        if response.clicked() {
                             self.ctl.choose_file(kind);
                         }
                     }
@@ -475,7 +647,6 @@ impl eframe::App for App {
 
         // ---- primary key ----
         let pr = board.r(38.0, 796.0, 853.0, 62.0);
-        let (pc, ph) = clicked("primary", pr);
         let ready = dev.is_some() && st.plan.as_ref().is_some_and(|p| p.ready) && st.phase != Phase::Done;
         let label = match (st.phase, st.mode) {
             (Phase::Connecting, _) => "READING…",
@@ -486,18 +657,19 @@ impl eframe::App for App {
             (_, Mode::Restore) => "REVIEW & RESTORE",
             _ => "REVIEW & FLASH",
         };
-        key(&p, pr, false, ph && active && ready, !(active && ready));
+        let primary = button("primary", label, pr, active && ready);
+        key(&p, pr, false, primary.hovered() && active && ready, !(active && ready));
         let lw = p.measure(label, "cond", 32.0, 3.0);
         let lx = 38.0 + (853.0 - lw - 48.0) / 2.0;
         draw_icon(&p, Icon::Bolt, lx, 812.0, 30.0, MINT);
         p.text(lx + 48.0, 827.0, Align2::LEFT_CENTER, label, "cond", 32.0, KEYINK, 3.0);
-        if pc && active && ready {
+        if primary.clicked() {
             if st.mode == Mode::Backup {
                 self.ctl.save_backup();
             } else {
                 self.dialog = Dialog::Review;
             }
-        } else if pc && !modal {
+        } else if primary.hovered() && !modal && ui.input(|i| i.pointer.primary_clicked()) {
             self.nudged = now;
         }
 
@@ -525,24 +697,35 @@ impl eframe::App for App {
         p.frame(bar, hex(0x6c6464), 1.0);
         p.rect(board.r(52.0, 960.0, 344.0 * st.pct.clamp(0.0, 1.0), 16.0), MINT);
         p.text(458.0, 968.0, Align2::RIGHT_CENTER, &format!("{}%", (st.pct * 100.0) as u32), "tech", 19.0, MINT, 0.0);
+        let progress_phase = st.stage.iter().zip(["Reading", "Saving backup", "Writing", "Verifying"])
+            .find_map(|(stage, name)| (*stage == Stage::Active).then_some(name))
+            .unwrap_or(if st.phase == Phase::Done { "Completed" } else { "Transfer" });
+        if !modal {
+            accessible_progress(ui, board.r(38.0, 900.0, 432.0, 96.0), st.pct, progress_phase);
+        }
 
         // ---- log ----
         p.label(496.0, 884.0, "OPERATION LOG", Some(840.0));
         p.text(891.0, 884.0, Align2::RIGHT_CENTER, "CLEAR", "tech", 12.0, hex(0xa9d8e6), 1.5);
-        if clicked("clearlog", board.r(850.0, 874.0, 42.0, 20.0)).0 && !modal {
+        if button("clearlog", "Clear operation log", board.r(850.0, 874.0, 42.0, 20.0), !modal).clicked() {
             self.ctl.clear_log();
         }
         p.frame(board.r(496.0, 900.0, 395.0, 96.0), hex(0x50465a), 1.0);
-        let clip = painter.with_clip_rect(board.r(506.0, 900.0, 378.0, 96.0));
-        let lines: Vec<&String> = st.log.iter().rev().take(4).collect();
-        for (i, l) in lines.iter().rev().enumerate() {
-            let col = if l.contains("Refused") || l.contains("error") || l.contains("gone") { WARN } else { hex(0xcfeee2) };
-            p.note("plex", l);
-            clip.text(board.p(508.0, 920.0 + i as f32 * 19.0), Align2::LEFT_CENTER, l.as_str(), board.f("plex", 13.0), col);
+        let log_text = st.log.join("\n");
+        p.note("plex", &log_text);
+        if !modal {
+            accessible_readonly_text(
+                ui,
+                board.r(504.0, 908.0, 383.0, 86.0),
+                "operation-log",
+                "Operation log",
+                &log_text,
+                board.f("plex", 13.0),
+            );
         }
 
         // ---- flash map ----
-        self.flash_map(ui, &p, &st);
+        self.flash_map(ui, &p, &st, !modal);
 
         // ---- dialogs ----
         self.dialogs(ui, &p, &st, &line);
@@ -558,7 +741,7 @@ impl eframe::App for App {
 }
 
 impl App {
-    fn flash_map(&mut self, ui: &egui::Ui, p: &Painter, st: &Shared) {
+    fn flash_map(&mut self, ui: &egui::Ui, p: &Painter, st: &Shared, accessible: bool) {
         let (board, s, painter) = (p.b, p.b.s, p.p);
         let dev = st.device.as_ref();
         p.label(938.0, 148.0, "FLASH MAP", Some(1310.0));
@@ -681,6 +864,31 @@ impl App {
                 &format!("SECTOR {:02X} · 0x{:05X}-0x{:05X} · {}{what}", i, i * 0x1000, i * 0x1000 + 0xFFF, st.map[i].name()),
                 "plex", 14.0, DIM, 0.0);
         }
+
+        if dev.is_some() && accessible {
+            let regions = Region::LEGEND
+                .iter()
+                .filter_map(|&region| {
+                    let ranges = region_ranges(&st.map, region);
+                    (!ranges.is_empty()).then(|| format!("{} sectors {ranges}", region.name()))
+                })
+                .collect::<Vec<_>>()
+                .join("; ");
+            let change = match (st.phase, st.marks.len()) {
+                (_, 0) if st.mode == Mode::Backup => "A backup reads all 256 sectors".to_string(),
+                (_, 0) => "No sectors are marked to change".to_string(),
+                (Phase::Done, count) => format!("{count} sectors were written and verified"),
+                (Phase::Working, count) => format!("Writing or verifying {count} sectors"),
+                (_, count) => format!("{count} sectors will change"),
+            };
+            accessible_text(
+                ui,
+                board.r(938.0, 158.0, 562.0, 748.0),
+                "flash-map-summary",
+                format!("Flash map, 256 sectors of 4 KiB. {regions}. {change}."),
+                false,
+            );
+        }
     }
 
     fn dialogs(&mut self, ui: &egui::Ui, p: &Painter, st: &Shared, line: &str) {
@@ -708,7 +916,10 @@ impl App {
             ], vec![("NO", 6), ("YES", 5)])
         } else {
             match self.dialog {
-                Dialog::None => return,
+                Dialog::None => {
+                    self.focused_dialog = None;
+                    return;
+                }
                 Dialog::Review => {
                     let Some(plan) = st.plan.as_ref().filter(|p| p.ready && st.phase == Phase::Ready) else {
                         self.dialog = Dialog::None;
@@ -770,6 +981,7 @@ impl App {
         };
         let screen = painter.clip_rect();
         painter.rect_filled(screen, CornerRadius::ZERO, Color32::from_black_alpha(160));
+        let accessible_body = body.iter().map(|(text, _)| text.as_str()).filter(|text| !text.is_empty()).collect::<Vec<_>>().join(" ");
         // wrapped to the dialog's text width, measured in the font itself
         let fits = |l: &str| p.measure(l, "tech", 16.5, 0.2) <= 690.0;
         let wrapped: Vec<(String, Color32)> = body.into_iter().flat_map(|(t, c)| wrap(&t, &fits).into_iter().map(move |l| (l, c))).collect();
@@ -792,13 +1004,40 @@ impl App {
             p.text(420.0, y + 12.0, Align2::LEFT_CENTER, l, "tech", 16.5, *c, 0.2);
             y += 27.0;
         }
+        let dialog_accessible = format!("{title}. {accessible_body}");
+        let dialog_text = accessible_text(
+            ui,
+            board.r(420.0, top + 24.0, 696.0, h - 112.0),
+            ("dialog-text", title),
+            &dialog_accessible,
+            false,
+        );
+        ui.ctx().accesskit_node_builder(dialog_text.id, |node| {
+            node.set_role(egui::accesskit::Role::Dialog);
+            node.clear_value();
+            node.set_label(dialog_accessible);
+            node.set_modal();
+            node.set_live(if st.alert.is_some() { egui::accesskit::Live::Assertive } else { egui::accesskit::Live::Polite });
+        });
+        if self.focused_dialog.as_deref() != Some(title) {
+            dialog_text.request_focus();
+            self.focused_dialog = Some(title.to_string());
+        }
         if !choices.is_empty() {
             y += 12.0;
         }
         for name in &choices {
             let r = board.r(420.0, y, 696.0, 28.0);
-            let resp = ui.interact(r, ui.id().with(("choice", name.as_str())), Sense::click());
             let sel = *name == self.port_pick;
+            let resp = accessible_control(
+                ui,
+                r,
+                ("choice", name.as_str()),
+                WidgetType::RadioButton,
+                format!("MIDI port {name}"),
+                true,
+                Some(sel),
+            );
             if resp.hovered() {
                 p.rect(r, hex(0x312a26));
             }
@@ -818,7 +1057,9 @@ impl App {
             let w = if primary { 254.0 } else { (p.measure(label, "cond", 22.0, 1.6) + 48.0).max(150.0) };
             x -= w;
             let r = board.r(x, top + h - 78.0, w, 52.0);
-            let resp = ui.interact(r, ui.id().with(("dlg", *label)), Sense::click());
+            let typ = if matches!(code, 7 | 8) { WidgetType::Link } else { WidgetType::Button };
+            let spoken = if *code == 2 { format!("Write {} sectors", st.plan.as_ref().map(|p| p.count).unwrap_or(0)) } else { label.to_string() };
+            let resp = accessible_control(ui, r, ("dlg", *label), typ, spoken, true, None);
             key(p, r, primary, resp.hovered(), false);
             let t = if *code == 2 { format!("WRITE {} SECTORS", st.plan.as_ref().map(|p| p.count).unwrap_or(0)) } else { label.to_string() };
             p.text(x + w / 2.0, top + h - 52.0, Align2::CENTER_CENTER, &t, "cond", 22.0, KEYINK, 1.6);
@@ -1061,8 +1302,16 @@ fn checkbox(ui: &egui::Ui, p: &Painter, x: f32, y: f32, text: &str, on: bool, en
         p.p.line(pts.to_vec(), Stroke::new(3.0 * b.s, MINT));
     }
     let w = p.text(x + 34.0, y, Align2::LEFT_CENTER, text, "tech", 16.0, INK, 0.4);
-    let resp = ui.interact(b.r(x, y - 12.0, 34.0 + w, 24.0), ui.id().with(text), Sense::click());
-    enabled && resp.clicked()
+    let resp = accessible_control(
+        ui,
+        b.r(x, y - 12.0, 34.0 + w, 24.0),
+        text,
+        WidgetType::Checkbox,
+        text,
+        enabled,
+        Some(on),
+    );
+    resp.clicked()
 }
 
 fn hatch(p: &Painter, r: Rect, strength: f32) {
@@ -1160,4 +1409,103 @@ fn noise_texture(ctx: &egui::Context) -> TextureHandle {
     let image = egui::ColorImage::new([n, n], pixels);
     let opts = TextureOptions { wrap_mode: TextureWrapMode::Repeat, ..TextureOptions::NEAREST };
     ctx.load_texture("noise", image, opts)
+}
+
+#[cfg(test)]
+mod accessibility_tests {
+    use super::*;
+    use egui::accesskit::{Action, Live, Role, Toggled};
+
+    fn node<'a>(nodes: &'a [(egui::accesskit::NodeId, egui::accesskit::Node)], label: &str) -> &'a egui::accesskit::Node {
+        nodes
+            .iter()
+            .find_map(|(_, node)| (node.label() == Some(label) || node.value() == Some(label)).then_some(node))
+            .unwrap()
+    }
+
+    #[test]
+    fn custom_painted_widgets_export_accesskit_semantics() {
+        let context = egui::Context::default();
+        context.enable_accesskit();
+        let mut output = context.run_ui(Default::default(), |ui| {
+                accessible_control(
+                    ui,
+                    Rect::from_min_size(pos2(10.0, 10.0), vec2(120.0, 30.0)),
+                    "test-button",
+                    WidgetType::Button,
+                    "Save full backup",
+                    true,
+                    None,
+                );
+                accessible_control(
+                    ui,
+                    Rect::from_min_size(pos2(10.0, 50.0), vec2(180.0, 30.0)),
+                    "test-checkbox",
+                    WidgetType::Checkbox,
+                    "Keep this unit's bootloader",
+                    true,
+                    Some(true),
+                );
+                accessible_control(
+                    ui,
+                    Rect::from_min_size(pos2(10.0, 90.0), vec2(180.0, 30.0)),
+                    "test-radio",
+                    WidgetType::RadioButton,
+                    "MIDI port FM-1",
+                    true,
+                    Some(true),
+                );
+                accessible_progress(
+                    ui,
+                    Rect::from_min_size(pos2(10.0, 130.0), vec2(200.0, 30.0)),
+                    0.42,
+                    "Writing",
+                );
+                accessible_text(
+                    ui,
+                    Rect::from_min_size(pos2(10.0, 170.0), vec2(200.0, 30.0)),
+                    "test-status",
+                    "Backup saved",
+                    true,
+                );
+                accessible_readonly_text(
+                    ui,
+                    Rect::from_min_size(pos2(10.0, 210.0), vec2(300.0, 80.0)),
+                    "test-log",
+                    "Operation log",
+                    "[10:00:00] First line\n[10:00:01] Second line",
+                    FontId::monospace(13.0),
+                );
+        });
+        let update = output.platform_output.accesskit_update.take().unwrap();
+        output.textures_delta.clear();
+
+        let button = node(&update.nodes, "Save full backup");
+        assert_eq!(button.role(), Role::Button);
+        assert!(button.supports_action(Action::Focus));
+        assert!(button.supports_action(Action::Click));
+
+        let checkbox = node(&update.nodes, "Keep this unit's bootloader");
+        assert_eq!(checkbox.role(), Role::CheckBox);
+        assert_eq!(checkbox.toggled(), Some(Toggled::True));
+
+        let radio = node(&update.nodes, "MIDI port FM-1");
+        assert_eq!(radio.role(), Role::RadioButton);
+        assert_eq!(radio.toggled(), Some(Toggled::True));
+
+        let progress = node(&update.nodes, "Writing");
+        assert_eq!(progress.role(), Role::ProgressIndicator);
+        assert_eq!(progress.numeric_value(), Some(42.0));
+        assert_eq!(progress.min_numeric_value(), Some(0.0));
+        assert_eq!(progress.max_numeric_value(), Some(100.0));
+
+        let status = node(&update.nodes, "Backup saved");
+        assert_eq!(status.role(), Role::Label);
+        assert_eq!(status.live(), Some(Live::Polite));
+
+        let log = node(&update.nodes, "Operation log");
+        assert_eq!(log.role(), Role::MultilineTextInput);
+        assert!(log.is_read_only());
+        assert!(log.supports_action(Action::Focus));
+    }
 }
