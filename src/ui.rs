@@ -167,6 +167,7 @@ fn accessible_readonly_text(
 ) -> Response {
     let id = ui.id().with(id);
     let mut buffer = text;
+    let rows = text.lines().count().max(4);
     let mut layouter = |ui: &egui::Ui, text: &dyn egui::TextBuffer, wrap_width: f32| {
         let mut job = LayoutJob::default();
         job.wrap.max_width = wrap_width;
@@ -189,16 +190,35 @@ fn accessible_readonly_text(
         }
         ui.fonts_mut(|fonts| fonts.layout_job(job))
     };
-    let response = ui.put(
-        rect,
-        egui::TextEdit::multiline(&mut buffer)
-            .id(id)
-            .font(font.clone())
-            .layouter(&mut layouter)
-            .desired_width(rect.width())
-            .desired_rows(4)
-            .frame(egui::Frame::NONE),
-    );
+    let response = ui
+        .scope_builder(
+            egui::UiBuilder::new()
+                .max_rect(rect)
+                .layout(egui::Layout::top_down(egui::Align::Min)),
+            |ui| {
+                egui::ScrollArea::vertical()
+                    .id_salt(id.with("scroll"))
+                    .max_width(rect.width())
+                    .max_height(rect.height())
+                    .min_scrolled_height(rect.height())
+                    .auto_shrink([false, false])
+                    .stick_to_bottom(true)
+                    .show(ui, |ui| {
+                        egui::TextEdit::multiline(&mut buffer)
+                            .id(id)
+                            .font(font.clone())
+                            .layouter(&mut layouter)
+                            .desired_width(ui.available_width())
+                            .desired_rows(rows)
+                            .frame(egui::Frame::NONE)
+                            .show(ui)
+                            .response
+                            .response
+                    })
+                    .inner
+            },
+        )
+        .inner;
     ui.ctx().accesskit_node_builder(response.id, |node| {
         node.set_label(label);
         node.set_read_only();
@@ -388,7 +408,12 @@ impl eframe::App for App {
             None if st.phase == Phase::Connecting => "Connecting to device".to_string(),
             None if st.multiple => "More than one device found".to_string(),
             None if let Some(name) = &st.midi => format!("{name} is running over USB MIDI"),
-            None => "No device connected".to_string(),
+            None => concat!(
+                "No device connected. If M-VAVE firmware or Felucca is running, connect it and use Download Mode. ",
+                "If Felucca, SLOOP, or Snoop37 is running, hold Octave minus and Octave plus for 5 seconds. ",
+                "Then connect USB with a data cable and no hub."
+            )
+            .to_string(),
         };
         if !modal {
             accessible_text(ui, board.r(62.0, 173.0, 805.0, 142.0), "device-summary", device_summary, false);
@@ -891,7 +916,7 @@ impl App {
         }
     }
 
-    fn dialogs(&mut self, ui: &egui::Ui, p: &Painter, st: &Shared, line: &str) {
+    fn dialogs(&mut self, ui: &mut egui::Ui, p: &Painter, st: &Shared, line: &str) {
         let (board, painter) = (p.b, p.p);
         let ctl = self.ctl.clone();
         // lines to choose one of, under the text (the Port dialog's ports)
@@ -1023,6 +1048,12 @@ impl App {
             dialog_text.request_focus();
             self.focused_dialog = Some(title.to_string());
         }
+        let dialog_ui = ui.new_child(
+            egui::UiBuilder::new()
+                .id_salt(("dialog-controls", title))
+                .max_rect(d)
+                .accessibility_parent(dialog_text.id),
+        );
         if !choices.is_empty() {
             y += 12.0;
         }
@@ -1030,7 +1061,7 @@ impl App {
             let r = board.r(420.0, y, 696.0, 28.0);
             let sel = *name == self.port_pick;
             let resp = accessible_control(
-                ui,
+                &dialog_ui,
                 r,
                 ("choice", name.as_str()),
                 WidgetType::RadioButton,
@@ -1059,7 +1090,7 @@ impl App {
             let r = board.r(x, top + h - 78.0, w, 52.0);
             let typ = if matches!(code, 7 | 8) { WidgetType::Link } else { WidgetType::Button };
             let spoken = if *code == 2 { format!("Write {} sectors", st.plan.as_ref().map(|p| p.count).unwrap_or(0)) } else { label.to_string() };
-            let resp = accessible_control(ui, r, ("dlg", *label), typ, spoken, true, None);
+            let resp = accessible_control(&dialog_ui, r, ("dlg", *label), typ, spoken, true, None);
             key(p, r, primary, resp.hovered(), false);
             let t = if *code == 2 { format!("WRITE {} SECTORS", st.plan.as_ref().map(|p| p.count).unwrap_or(0)) } else { label.to_string() };
             p.text(x + w / 2.0, top + h - 52.0, Align2::CENTER_CENTER, &t, "cond", 22.0, KEYINK, 1.6);
@@ -1086,7 +1117,7 @@ impl App {
             }
             x -= 16.0;
         }
-        if ui.input(|i| i.key_pressed(egui::Key::Escape)) && st.alert.is_none() {
+        if dialog_ui.input(|i| i.key_pressed(egui::Key::Escape)) && st.alert.is_none() {
             if self.dialog == Dialog::None && st.suggest_boot.is_some() {
                 ctl.answer_boot_suggestion(false);
             }
@@ -1423,6 +1454,23 @@ mod accessibility_tests {
             .unwrap()
     }
 
+    fn node_id(nodes: &[(egui::accesskit::NodeId, egui::accesskit::Node)], label: &str) -> egui::accesskit::NodeId {
+        nodes
+            .iter()
+            .find_map(|(id, node)| (node.label() == Some(label) || node.value() == Some(label)).then_some(*id))
+            .unwrap()
+    }
+
+    fn is_descendant(
+        nodes: &[(egui::accesskit::NodeId, egui::accesskit::Node)],
+        parent: egui::accesskit::NodeId,
+        target: egui::accesskit::NodeId,
+    ) -> bool {
+        nodes.iter().find(|(id, _)| *id == parent).is_some_and(|(_, node)| {
+            node.children().iter().any(|child| *child == target || is_descendant(nodes, *child, target))
+        })
+    }
+
     #[test]
     fn custom_painted_widgets_export_accesskit_semantics() {
         let context = egui::Context::default();
@@ -1476,6 +1524,29 @@ mod accessibility_tests {
                     "[10:00:00] First line\n[10:00:01] Second line",
                     FontId::monospace(13.0),
                 );
+                let dialog = accessible_text(
+                    ui,
+                    Rect::from_min_size(pos2(10.0, 300.0), vec2(300.0, 100.0)),
+                    "test-dialog",
+                    "Test dialog",
+                    false,
+                );
+                ui.ctx().accesskit_node_builder(dialog.id, |node| node.set_role(Role::Dialog));
+                let dialog_ui = ui.new_child(
+                    egui::UiBuilder::new()
+                        .id_salt("test-dialog-controls")
+                        .max_rect(Rect::from_min_size(pos2(10.0, 300.0), vec2(300.0, 100.0)))
+                        .accessibility_parent(dialog.id),
+                );
+                accessible_control(
+                    &dialog_ui,
+                    Rect::from_min_size(pos2(20.0, 350.0), vec2(120.0, 30.0)),
+                    "test-dialog-action",
+                    WidgetType::Button,
+                    "Dialog action",
+                    true,
+                    None,
+                );
         });
         let update = output.platform_output.accesskit_update.take().unwrap();
         output.textures_delta.clear();
@@ -1507,5 +1578,9 @@ mod accessibility_tests {
         assert_eq!(log.role(), Role::MultilineTextInput);
         assert!(log.is_read_only());
         assert!(log.supports_action(Action::Focus));
+
+        let dialog = node_id(&update.nodes, "Test dialog");
+        let dialog_action = node_id(&update.nodes, "Dialog action");
+        assert!(is_descendant(&update.nodes, dialog, dialog_action));
     }
 }
