@@ -335,6 +335,10 @@ fn remember_dialog_focus(
     }
 }
 
+fn should_focus_dialog(pointer_input: bool, focused_dialog: Option<&str>, dialog: &str) -> bool {
+    !pointer_input && focused_dialog != Some(dialog)
+}
+
 /// The LCD's bottom line for the current state.
 fn prompt(s: &Shared) -> String {
     let n_done = s.marks.values().filter(|m| matches!(m, Mark::Written | Mark::Verified)).count();
@@ -381,15 +385,20 @@ impl eframe::App for App {
     fn ui(&mut self, ui: &mut egui::Ui, _frame: &mut eframe::Frame) {
         let st = self.ctl.snapshot();
         let ctx = ui.ctx().clone();
-        let (pointer_clicked, key_pressed) = ctx.input(|input| {
+        let (pointer_clicked, non_pointer_input) = ctx.input(|input| {
             (
                 input.pointer.primary_clicked(),
-                input.events.iter().any(|event| matches!(event, egui::Event::Key { pressed: true, .. })),
+                input.events.iter().any(|event| {
+                    matches!(
+                        event,
+                        egui::Event::Key { pressed: true, .. } | egui::Event::AccessKitActionRequest(_)
+                    )
+                }),
             )
         });
         if pointer_clicked {
             self.last_input_was_pointer = true;
-        } else if key_pressed {
+        } else if non_pointer_input {
             self.last_input_was_pointer = false;
         }
         let screen = ctx.content_rect();
@@ -1223,7 +1232,11 @@ impl App {
             &mut self.dialog_return_focus,
             self.last_input_was_pointer,
         );
-        if self.dialog_return_focus.is_some() && self.focused_dialog.as_deref() != Some(dialog_accessible.as_str()) {
+        if should_focus_dialog(
+            self.last_input_was_pointer,
+            self.focused_dialog.as_deref(),
+            &dialog_accessible,
+        ) {
             dialog_text.request_focus();
             self.focused_dialog = Some(dialog_accessible.clone());
         }
@@ -1879,5 +1892,10 @@ mod accessibility_tests {
         let ordered = labels.into_iter().zip(layout).collect::<Vec<_>>();
         assert_eq!(ordered[0].0, "CANCEL");
         assert!(ordered[0].1.0 < ordered[1].1.0);
+
+        assert!(should_focus_dialog(false, None, "ERROR. Device disconnected"));
+        assert!(!should_focus_dialog(true, None, "ABOUT. M-Flasher"));
+        assert!(!should_focus_dialog(false, Some("REVIEW. Firmware"), "REVIEW. Firmware"));
+        assert!(should_focus_dialog(false, Some("ERROR. First"), "ERROR. Second"));
     }
 }
