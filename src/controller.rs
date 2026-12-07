@@ -1064,7 +1064,8 @@ fn recent_backups(dir: &Path, n: usize) -> Vec<BackupInfo> {
 
 /// The picker's claim, given back if its thread ends without giving it back
 /// itself (a panic in the file dialog): the window's controls would otherwise
-/// stay disabled until M-Flasher is restarted.
+/// stay disabled until M-Flasher is restarted. (Only where panics unwind:
+/// release builds abort on a panic, so there a failing file dialog ends M-Flasher.)
 struct PickerClaim(Option<Controller>);
 
 impl Drop for PickerClaim {
@@ -1106,6 +1107,7 @@ mod picker_tests {
     #[test]
     fn slow_picker_rejects_repeat_clicks_then_allows_retry_after_cancel() {
         let c = Controller::idle(egui::Context::default());
+        c.with(|s| s.files.insert(file_key(FileKind::Firmware), PathBuf::from("before.fwsc")));
         let (started_tx, started_rx) = mpsc::channel();
         let (close_tx, close_rx) = mpsc::channel();
         c.pick_file_with(FileKind::Firmware, rfd::FileDialog::new(), move |_| {
@@ -1124,13 +1126,14 @@ mod picker_tests {
                 None
             });
         }
+        assert_eq!(c.picking.load(Ordering::SeqCst), 1, "one claim");
         assert!(duplicate_rx.recv_timeout(Duration::from_millis(200)).is_err(), "duplicate picker");
         // Snapshotting and changing state still work while the picker waits.
         assert!(!c.snapshot().busy);
-        assert!(c.snapshot().files.is_empty());
+        assert_eq!(c.snapshot().file(FileKind::Firmware).as_deref(), Some("before.fwsc"));
         close_tx.send(()).unwrap();
         wait_closed(&c);
-        assert!(c.snapshot().files.is_empty(), "cancel preserves the choice");
+        assert_eq!(c.snapshot().file(FileKind::Firmware).as_deref(), Some("before.fwsc"), "cancel preserves the choice");
         c.pick_file_with(FileKind::Firmware, rfd::FileDialog::new(), |_| Some(PathBuf::from("test.fwsc")));
         wait_closed(&c);
         assert_eq!(c.snapshot().file(FileKind::Firmware).as_deref(), Some("test.fwsc"));

@@ -97,8 +97,8 @@ pub struct App {
     selected_operation: Option<egui::Id>,
     /// A file dialog was open in the last frame.
     was_picking: bool,
-    /// The key that opened the file dialog, with the keyboard: focus goes back
-    /// to it when the dialog closes.
+    /// The key that opened the file dialog with the keyboard: focus goes back to
+    /// it when the dialog closes, unless the user moved on meanwhile.
     picker_return_focus: Option<egui::Id>,
     fonts: crate::fonts::Fonts,
 }
@@ -484,6 +484,12 @@ impl eframe::App for App {
         } else if non_pointer_input {
             self.last_input_was_pointer = false;
         }
+        if self.picker_return_focus.is_some()
+            && (pointer_clicked || ctx.memory(|memory| memory.focused()).is_some_and(|f| Some(f) != self.picker_return_focus))
+        {
+            // the user moved on while the file dialog was open, or clicked
+            self.picker_return_focus = None;
+        }
         let screen = ctx.content_rect();
         let s = (screen.width() / W).min(screen.height() / H);
         let board = Board { s, o: screen.center() - vec2(W * s, H * s) / 2.0 };
@@ -505,11 +511,6 @@ impl eframe::App for App {
         }
         let modal = self.dialog != Dialog::None || st.alert.is_some() || st.suggest_boot.is_some();
         let picking = self.ctl.picking();
-        if picking && !self.was_picking {
-            // a file dialog opened: its key is disabled, and loses focus, until it closes
-            self.picker_return_focus =
-                (!self.last_input_was_pointer).then(|| ctx.memory(|memory| memory.focused())).flatten();
-        }
         self.was_picking = picking;
         if !picking && modal && !self.dialog_focus_prepared {
             // (an alert as the file dialog closed: focus goes back to its key after it)
@@ -822,6 +823,7 @@ impl eframe::App for App {
             }
             (_, Mode::Restore) => {
                 if file_row(&p, "BACKUP FILE", st.file(FileKind::Restore), "CHOOSE FILE", "chooserestore") {
+                    self.picker_opened(ui.id().with("chooserestore"));
                     self.ctl.choose_file(FileKind::Restore, rfd::FileDialog::new().set_parent(frame));
                 }
                 let chosen = st.file(FileKind::Restore);
@@ -868,6 +870,7 @@ impl eframe::App for App {
             }
             (_, Mode::Firmware) => {
                 if file_row(&p, "FIRMWARE FILE", st.file(FileKind::Firmware), "CHOOSE FILE", "choosefw") {
+                    self.picker_opened(ui.id().with("choosefw"));
                     self.ctl.choose_file(FileKind::Firmware, rfd::FileDialog::new().set_parent(frame));
                 }
                 p.text(56.0, 743.0, Align2::LEFT_CENTER, "The unit's bootloader is kept. To change it, use FLASH BOOTLOADER.", "plex", 14.0, DIM, 0.0);
@@ -929,6 +932,7 @@ impl eframe::App for App {
                         key(&p, br, false, response.hovered() && active, !active, response.has_focus());
                         p.text(801.0, 727.0, Align2::CENTER_CENTER, if picking { "CHOOSING…" } else { "CHOOSE FILE" }, "cond", 18.0, KEYINK, 1.6);
                         if response.clicked() {
+                            self.picker_opened(response.id);
                             self.ctl.choose_file(kind, rfd::FileDialog::new().set_parent(frame));
                         }
                     }
@@ -1055,6 +1059,15 @@ impl eframe::App for App {
 }
 
 impl App {
+    /// A file dialog is opened from the key `id`: with the keyboard (or a screen
+    /// reader's action), focus goes back to it when the dialog closes, as the key
+    /// is disabled, and loses focus, while the dialog is open.
+    fn picker_opened(&mut self, id: egui::Id) {
+        self.picker_return_focus = (!self.last_input_was_pointer).then_some(id);
+        // (the dialog is open from this frame on: no return in this frame)
+        self.was_picking = true;
+    }
+
     fn flash_map(&mut self, ui: &egui::Ui, p: &Painter, st: &Shared, accessible: bool) {
         let (board, s, painter) = (p.b, p.b.s, p.p);
         let dev = st.device.as_ref();
@@ -1259,15 +1272,17 @@ impl App {
                         self.restore_after_busy = false;
                     }
                     if !self.was_picking && let Some(id) = self.picker_return_focus {
-                        let focusable = ui.ctx().read_response(id)
-                            .is_some_and(|response| response.enabled() && response.sense.is_focusable());
-                        if self.last_input_was_pointer || ui.memory(|memory| memory.focused()).is_some() {
-                            // the user clicked, or focus is somewhere already
-                            self.picker_return_focus = None;
-                        } else if focusable {
-                            // (else: planning the chosen file; the key comes back after it)
-                            ui.memory_mut(|memory| memory.request_focus(id));
-                            self.picker_return_focus = None;
+                        match ui.ctx().read_response(id) {
+                            // the key is gone (the unit was unplugged, another operation
+                            // chosen), or focus is somewhere already
+                            None => self.picker_return_focus = None,
+                            Some(_) if ui.memory(|memory| memory.focused()).is_some() => self.picker_return_focus = None,
+                            Some(response) if response.enabled() && response.sense.is_focusable() => {
+                                ui.memory_mut(|memory| memory.request_focus(id));
+                                self.picker_return_focus = None;
+                            }
+                            // planning the chosen file: the key comes back after it
+                            Some(_) => {}
                         }
                     }
                     return;
