@@ -759,6 +759,7 @@ impl Controller {
         });
         let Some((previous, backup_dir)) = choice else { return };
         std::thread::spawn(move || {
+            let mut claim = PickerClaim(Some(c.clone()));
             // Don't leave the shell to reopen its recent location (which can
             // be an unavailable removable drive or network share). Remember
             // our own selection, otherwise start in a useful existing folder.
@@ -782,6 +783,7 @@ impl Controller {
                     c.choices.fetch_add(1, Ordering::SeqCst);
                     s.files.insert(file_key(kind), p);
                 }
+                claim.0 = None;
                 c.picking.fetch_sub(1, Ordering::SeqCst);
             });
             if chosen {
@@ -1060,6 +1062,20 @@ fn recent_backups(dir: &Path, n: usize) -> Vec<BackupInfo> {
     }).collect()
 }
 
+/// The picker's claim, given back if its thread ends without giving it back
+/// itself (a panic in the file dialog): the window's controls would otherwise
+/// stay disabled until M-Flasher is restarted.
+struct PickerClaim(Option<Controller>);
+
+impl Drop for PickerClaim {
+    fn drop(&mut self) {
+        if let Some(c) = self.0.take() {
+            c.picking.fetch_sub(1, Ordering::SeqCst);
+            c.ctx.request_repaint();
+        }
+    }
+}
+
 #[cfg(test)]
 mod picker_tests {
     use super::*;
@@ -1099,9 +1115,16 @@ mod picker_tests {
         });
         assert!(c.picking(), "disabled before the worker starts");
         started_rx.recv_timeout(Duration::from_secs(5)).unwrap();
+        // (a panic in a picker's thread wouldn't fail the test: duplicates report instead)
+        let (duplicate_tx, duplicate_rx) = mpsc::channel();
         for _ in 0..20 {
-            c.pick_file_with(FileKind::Restore, rfd::FileDialog::new(), |_| panic!("duplicate picker"));
+            let duplicate_tx = duplicate_tx.clone();
+            c.pick_file_with(FileKind::Restore, rfd::FileDialog::new(), move |_| {
+                duplicate_tx.send(()).unwrap();
+                None
+            });
         }
+        assert!(duplicate_rx.recv_timeout(Duration::from_millis(200)).is_err(), "duplicate picker");
         // Snapshotting and changing state still work while the picker waits.
         assert!(!c.snapshot().busy);
         assert!(c.snapshot().files.is_empty());
@@ -1117,7 +1140,23 @@ mod picker_tests {
     fn picker_cannot_open_during_device_work() {
         let c = Controller::idle(egui::Context::default());
         c.with(|s| s.busy = true);
-        c.pick_file_with(FileKind::Firmware, rfd::FileDialog::new(), |_| panic!("picker during work"));
+        let (opened_tx, opened_rx) = mpsc::channel();
+        c.pick_file_with(FileKind::Firmware, rfd::FileDialog::new(), move |_| {
+            opened_tx.send(()).unwrap();
+            None
+        });
         assert!(!c.picking());
+        assert!(opened_rx.recv_timeout(Duration::from_millis(200)).is_err(), "picker during work");
+    }
+
+    #[test]
+    fn a_picker_that_panics_gives_its_claim_back() {
+        let c = Controller::idle(egui::Context::default());
+        c.pick_file_with(FileKind::Firmware, rfd::FileDialog::new(), |_| panic!("file dialog failed"));
+        wait_closed(&c);
+        // and another can open
+        c.pick_file_with(FileKind::Firmware, rfd::FileDialog::new(), |_| Some(PathBuf::from("test.fwsc")));
+        wait_closed(&c);
+        assert_eq!(c.snapshot().file(FileKind::Firmware).as_deref(), Some("test.fwsc"));
     }
 }
