@@ -87,6 +87,9 @@ pub struct App {
     log_text: String,
     /// A dialog was drawn in the last frame: its arrow keys are not passed on.
     dialog_open: bool,
+    /// The input of the last frame a dialog was drawn in, the one that closed it,
+    /// was the pointer's.
+    dialog_input_was_pointer: bool,
     /// The dialog closed while an operation ran: focus goes back when it ends.
     restore_after_busy: bool,
     /// The selected operation key: focus goes there when the control that had it
@@ -122,6 +125,7 @@ impl App {
             log_lines: vec![],
             log_text: String::new(),
             dialog_open: false,
+            dialog_input_was_pointer: false,
             restore_after_busy: false,
             selected_operation: None,
             fonts,
@@ -388,7 +392,9 @@ fn hold_arrow_focus(ui: &egui::Ui) {
             egui::Event::Key { key, pressed: true, modifiers, .. } => match key {
                 egui::Key::ArrowUp | egui::Key::ArrowDown | egui::Key::ArrowLeft | egui::Key::ArrowRight
                     if !modifiers.any() => Some(true),
-                egui::Key::Tab | egui::Key::Escape => Some(false),
+                // (as egui: Tab, Shift+Tab and Escape move focus, with other modifiers they don't)
+                egui::Key::Tab if !modifiers.any() || modifiers.shift_only() => Some(false),
+                egui::Key::Escape if !modifiers.any() => Some(false),
                 _ => None,
             },
             _ => None,
@@ -470,13 +476,6 @@ impl eframe::App for App {
             self.last_input_was_pointer = true;
         } else if non_pointer_input {
             self.last_input_was_pointer = false;
-        }
-        if self.restore_after_busy && !self.dialog_open && ctx.memory(|memory| memory.focused()).is_some() {
-            // the user moved focus while the operation ran: leave it where they put it
-            // (nothing has focus while waiting: the dialog's key went with the dialog)
-            self.restore_after_busy = false;
-            self.dialog_focus_prepared = false;
-            self.dialog_return_focus = None;
         }
         let screen = ctx.content_rect();
         let s = (screen.width() / W).min(screen.height() / H);
@@ -1208,9 +1207,16 @@ impl App {
             match self.dialog {
                 Dialog::None => {
                     self.focused_dialog = None;
-                    if self.dialog_focus_prepared && self.last_input_was_pointer {
+                    // (checked here, after the controls are drawn: egui moves focus for Tab
+                    // as it draws them)
+                    let moved = self.restore_after_busy && ui.memory(|memory| memory.focused()).is_some();
+                    if self.dialog_focus_prepared
+                        && (self.dialog_input_was_pointer || self.last_input_was_pointer || moved)
+                    {
                         // closed with the pointer (or clicked while waiting): no focus ring
-                        // appears for a mouse user, as for a dialog opened with the pointer
+                        // appears for a mouse user, as for a dialog opened with the pointer.
+                        // Focus moved while the operation ran (nothing has focus while
+                        // waiting: the dialog's key went with it): it stays where the user put it.
                         self.dialog_return_focus = None;
                         self.dialog_focus_prepared = false;
                         self.restore_after_busy = false;
@@ -1289,6 +1295,7 @@ impl App {
             }
         };
         self.dialog_open = true;
+        self.dialog_input_was_pointer = self.last_input_was_pointer;
         hold_arrow_focus(ui);
         let screen = painter.clip_rect();
         painter.rect_filled(screen, CornerRadius::ZERO, Color32::from_black_alpha(160));
@@ -2038,20 +2045,23 @@ mod accessibility_tests {
             output.textures_delta.clear();
             ids
         }
-        let down = || vec![egui::Event::Key {
-            key: egui::Key::ArrowDown,
-            physical_key: None,
-            pressed: true,
-            repeat: false,
-            modifiers: egui::Modifiers::NONE,
-        }];
-        for dialog in [Dialog::None, Dialog::Shown, Dialog::Opening] {
+        let key = |key, modifiers| egui::Event::Key { key, physical_key: None, pressed: true, repeat: false, modifiers };
+        let down = || vec![key(egui::Key::ArrowDown, egui::Modifiers::NONE)];
+        // a Tab with another modifier doesn't move focus in egui, so ↓ still does
+        let down_ctrl_tab = || vec![key(egui::Key::ArrowDown, egui::Modifiers::NONE), key(egui::Key::Tab, egui::Modifiers::CTRL)];
+        for (dialog, events) in [
+            (Dialog::None, down()),
+            (Dialog::None, down_ctrl_tab()),
+            (Dialog::Shown, down()),
+            (Dialog::Opening, down()),
+            (Dialog::Opening, down_ctrl_tab()),
+        ] {
             let context = egui::Context::default();
             let (text, write) = frame(&context, vec![], dialog);
             context.memory_mut(|memory| memory.request_focus(text));
             frame(&context, vec![], dialog);
             assert!(context.memory(|memory| memory.has_focus(text)));
-            frame(&context, down(), dialog);
+            frame(&context, events, dialog);
             frame(&context, vec![], dialog);
             // egui's own behaviour, which a dialog must not have
             assert_eq!(context.memory(|memory| memory.has_focus(write)), dialog == Dialog::None);
