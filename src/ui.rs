@@ -510,7 +510,7 @@ impl eframe::App for App {
             self.review_when_planned = false;
         }
         let modal = self.dialog != Dialog::None || st.alert.is_some() || st.suggest_boot.is_some();
-        let picking = self.ctl.picking();
+        let picking = st.picking;
         self.was_picking = picking;
         if modal && !self.dialog_focus_prepared {
             // (an alert while the file dialog is open or as it closes: focus goes back

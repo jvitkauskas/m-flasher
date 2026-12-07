@@ -120,6 +120,8 @@ pub struct BackupInfo {
 pub struct Shared {
     pub phase: Phase,
     pub busy: bool,
+    /// A file dialog is open (set by `snapshot`, from the picker's claim).
+    pub picking: bool,
     pub multiple: bool,
     pub device: Option<DeviceView>,
     pub map: Vec<Region>,
@@ -227,6 +229,7 @@ impl Controller {
             shared: Arc::new(Mutex::new(Shared {
                 phase: Phase::Waiting,
                 busy: false,
+                picking: false,
                 multiple: false,
                 device: None,
                 map: vec![Region::Free; 256],
@@ -263,7 +266,11 @@ impl Controller {
     }
 
     pub fn snapshot(&self) -> Shared {
-        self.shared.lock().unwrap().clone()
+        let s = self.shared.lock().unwrap();
+        // Read under the lock the picker takes and gives back its claim under,
+        // and planning is admitted under: the window never sees the claim given
+        // back without the planning that was admitted before it.
+        Shared { picking: self.picking.load(Ordering::SeqCst) != 0, ..s.clone() }
     }
 
     fn with<R>(&self, f: impl FnOnce(&mut Shared) -> R) -> R {
@@ -737,7 +744,8 @@ impl Controller {
         }
     }
 
-    pub fn picking(&self) -> bool {
+    #[cfg(test)]
+    fn picking(&self) -> bool {
         self.picking.load(Ordering::SeqCst) != 0
     }
 
@@ -1123,6 +1131,7 @@ mod picker_tests {
             None
         });
         assert!(c.picking(), "disabled before the worker starts");
+        assert!(c.snapshot().picking, "the window sees it");
         started_rx.recv_timeout(Duration::from_secs(5)).unwrap();
         // (a panic in a picker's thread wouldn't fail the test: duplicates report instead)
         let (duplicate_tx, duplicate_rx) = mpsc::channel();
