@@ -378,6 +378,27 @@ fn drop_arrow_keys(raw_input: &mut egui::RawInput) {
     });
 }
 
+/// `drop_arrow_keys` only knows of a dialog drawn in the frame before: on the
+/// frame a dialog opens (Enter and ↓ in one batch, or a dialog the program
+/// opens), egui would still move focus with an arrow key to the nearest
+/// control among those drawn in this frame, the dialog's keys included.
+fn hold_arrow_focus(ui: &egui::Ui) {
+    let arrow_last = ui.input(|input| {
+        input.events.iter().rev().find_map(|event| match event {
+            egui::Event::Key { key, pressed: true, modifiers, .. } => match key {
+                egui::Key::ArrowUp | egui::Key::ArrowDown | egui::Key::ArrowLeft | egui::Key::ArrowRight
+                    if !modifiers.any() => Some(true),
+                egui::Key::Tab | egui::Key::Escape => Some(false),
+                _ => None,
+            },
+            _ => None,
+        })
+    });
+    if arrow_last == Some(true) {
+        ui.memory_mut(|memory| memory.move_focus(egui::FocusDirection::None));
+    }
+}
+
 fn should_focus_dialog(pointer_input: bool, focused_dialog: Option<&str>, dialog: &str) -> bool {
     !pointer_input && focused_dialog != Some(dialog)
 }
@@ -450,8 +471,9 @@ impl eframe::App for App {
         } else if non_pointer_input {
             self.last_input_was_pointer = false;
         }
-        if self.restore_after_busy && (pointer_clicked || non_pointer_input) && !self.dialog_open {
-            // the user moved on while the operation ran: leave focus where they put it
+        if self.restore_after_busy && !self.dialog_open && ctx.memory(|memory| memory.focused()).is_some() {
+            // the user moved focus while the operation ran: leave it where they put it
+            // (nothing has focus while waiting: the dialog's key went with the dialog)
             self.restore_after_busy = false;
             self.dialog_focus_prepared = false;
             self.dialog_return_focus = None;
@@ -1186,8 +1208,15 @@ impl App {
             match self.dialog {
                 Dialog::None => {
                     self.focused_dialog = None;
+                    if self.dialog_focus_prepared && self.last_input_was_pointer {
+                        // closed with the pointer (or clicked while waiting): no focus ring
+                        // appears for a mouse user, as for a dialog opened with the pointer
+                        self.dialog_return_focus = None;
+                        self.dialog_focus_prepared = false;
+                        self.restore_after_busy = false;
+                    }
                     if self.dialog_focus_prepared {
-                        if st.busy && !self.last_input_was_pointer {
+                        if st.busy {
                             // (a write started from the review, or planning after an alert):
                             // the control that had focus is disabled until the operation
                             // ends, so focus goes back then rather than to another control
@@ -1260,6 +1289,7 @@ impl App {
             }
         };
         self.dialog_open = true;
+        hold_arrow_focus(ui);
         let screen = painter.clip_rect();
         painter.rect_filled(screen, CornerRadius::ZERO, Color32::from_black_alpha(160));
         let accessible_body = body.iter().map(|(text, _)| text.as_str()).filter(|text| !text.is_empty()).collect::<Vec<_>>().join(" ");
@@ -1303,6 +1333,8 @@ impl App {
             node.set_modal();
             if announce {
                 node.set_live(egui::accesskit::Live::Assertive);
+                // (macOS announces a live region's value)
+                node.set_value(dialog_accessible.clone());
             }
         });
         remember_dialog_focus(
@@ -1388,6 +1420,10 @@ impl App {
                 ControlState { enabled: true, exposed: true },
                 None,
             );
+            if announce {
+                // the keys would inherit the dialog's live region and be announced too
+                ui.ctx().accesskit_node_builder(resp.id, |node| node.set_live(egui::accesskit::Live::Off));
+            }
             key(p, r, primary, resp.hovered(), false, resp.has_focus());
             let t = if *code == 2 { format!("WRITE {} SECTORS", st.plan.as_ref().map(|p| p.count).unwrap_or(0)) } else { label.to_string() };
             p.text(x + w / 2.0, top + h - 52.0, Align2::CENTER_CENTER, &t, "cond", 22.0, KEYINK, 1.6);
@@ -1973,9 +2009,13 @@ mod accessibility_tests {
     #[test]
     fn arrow_keys_do_not_move_focus_in_a_dialog() {
         // the dialog's text, with the lit key below it
-        fn frame(context: &egui::Context, events: Vec<egui::Event>, dialog: bool) -> (egui::Id, egui::Id) {
+        // `dialog`: drawn in the frame before (the input hook drops arrows), or
+        // opening in this frame (`hold_arrow_focus`)
+        #[derive(Clone, Copy, PartialEq)]
+        enum Dialog { None, Shown, Opening }
+        fn frame(context: &egui::Context, events: Vec<egui::Event>, dialog: Dialog) -> (egui::Id, egui::Id) {
             let mut input = egui::RawInput { events, ..Default::default() };
-            if dialog {
+            if dialog == Dialog::Shown {
                 drop_arrow_keys(&mut input);
             }
             let mut ids = (egui::Id::NULL, egui::Id::NULL);
@@ -1991,6 +2031,9 @@ mod accessibility_tests {
                     None,
                 );
                 ids = (text.id, write.id);
+                if dialog == Dialog::Opening {
+                    hold_arrow_focus(ui);
+                }
             });
             output.textures_delta.clear();
             ids
@@ -2002,7 +2045,7 @@ mod accessibility_tests {
             repeat: false,
             modifiers: egui::Modifiers::NONE,
         }];
-        for dialog in [false, true] {
+        for dialog in [Dialog::None, Dialog::Shown, Dialog::Opening] {
             let context = egui::Context::default();
             let (text, write) = frame(&context, vec![], dialog);
             context.memory_mut(|memory| memory.request_focus(text));
@@ -2011,7 +2054,7 @@ mod accessibility_tests {
             frame(&context, down(), dialog);
             frame(&context, vec![], dialog);
             // egui's own behaviour, which a dialog must not have
-            assert_eq!(context.memory(|memory| memory.has_focus(write)), !dialog);
+            assert_eq!(context.memory(|memory| memory.has_focus(write)), dialog == Dialog::None);
         }
     }
 
