@@ -120,6 +120,8 @@ pub struct BackupInfo {
 pub struct Shared {
     pub phase: Phase,
     pub busy: bool,
+    /// A file dialog is open (set by `snapshot`, from the picker's claim).
+    pub picking: bool,
     pub multiple: bool,
     pub device: Option<DeviceView>,
     pub map: Vec<Region>,
@@ -188,7 +190,7 @@ pub struct Controller {
     /// the plan was made from: a plan from older choices is never written.
     choices: Arc<AtomicU64>,
     planned: Arc<AtomicU64>,
-    /// The file dialogs open: no write starts while a file is being chosen.
+    /// One while a file dialog is opening or open: no second picker or write.
     picking: Arc<AtomicU64>,
     ctx: egui::Context,
 }
@@ -202,14 +204,32 @@ fn now() -> String {
     chrono::Local::now().format("%H:%M:%S").to_string()
 }
 
+fn picker_directory(kind: FileKind, previous: Option<PathBuf>, backup_dir: PathBuf, home: Option<PathBuf>) -> Option<PathBuf> {
+    previous.and_then(|p| p.parent().map(PathBuf::from)).filter(|p| p.is_dir())
+        .or_else(|| (kind == FileKind::Restore).then_some(backup_dir).filter(|p| p.is_dir()))
+        .or_else(|| home.as_ref().map(|p| p.join("Downloads")).filter(|p| p.is_dir()))
+        .or(home)
+}
+
 impl Controller {
     pub fn new(ctx: egui::Context) -> Controller {
+        let c = Self::idle(ctx);
+        let open_version = c.snapshot().open_version;
+        c.log(format!("M-Flasher {} started · m-bootloader {open_version} bundled", env!("CARGO_PKG_VERSION")));
+        c.refresh_backups();
+        let scanner = c.clone();
+        std::thread::spawn(move || scanner.scan_loop());
+        c
+    }
+
+    fn idle(ctx: egui::Context) -> Controller {
         let open_version = bundled_bootloader(BOARDS[1]).map(|(_, v)| v).unwrap_or_else(|_| "?".into());
         let backup_dir = default_backup_dir();
-        let c = Controller {
+        Controller {
             shared: Arc::new(Mutex::new(Shared {
                 phase: Phase::Waiting,
                 busy: false,
+                picking: false,
                 multiple: false,
                 device: None,
                 map: vec![Region::Free; 256],
@@ -242,16 +262,15 @@ impl Controller {
             planned: Arc::new(AtomicU64::new(0)),
             picking: Arc::new(AtomicU64::new(0)),
             ctx,
-        };
-        c.log(format!("M-Flasher {} started · m-bootloader {open_version} bundled", env!("CARGO_PKG_VERSION")));
-        c.refresh_backups();
-        let scanner = c.clone();
-        std::thread::spawn(move || scanner.scan_loop());
-        c
+        }
     }
 
     pub fn snapshot(&self) -> Shared {
-        self.shared.lock().unwrap().clone()
+        let s = self.shared.lock().unwrap();
+        // Read under the lock the picker takes and gives back its claim under,
+        // and planning is admitted under: the window never sees the claim given
+        // back without the planning that was admitted before it.
+        Shared { picking: self.picking.load(Ordering::SeqCst) != 0, ..s.clone() }
     }
 
     fn with<R>(&self, f: impl FnOnce(&mut Shared) -> R) -> R {
@@ -725,23 +744,44 @@ impl Controller {
         }
     }
 
-    /// Opens a file dialog in a thread; the choice is planned when it returns.
-    pub fn choose_file(&self, kind: FileKind) {
+    #[cfg(test)]
+    fn picking(&self) -> bool {
+        self.picking.load(Ordering::SeqCst) != 0
+    }
+
+    /// Opens an owned file dialog in a thread; the choice is planned when it returns.
+    pub fn choose_file(&self, kind: FileKind, dialog: rfd::FileDialog) {
+        self.pick_file_with(kind, dialog, |d| d.pick_file());
+    }
+
+    fn pick_file_with(&self, kind: FileKind, dialog: rfd::FileDialog,
+                      pick: impl FnOnce(rfd::FileDialog) -> Option<PathBuf> + Send + 'static) {
         let c = self.clone();
-        // counted with the lock a write is admitted under, until the choice is in
-        let dir = self.with(|s| {
-            self.picking.fetch_add(1, Ordering::SeqCst);
-            s.backup_dir.clone()
+        // Claim before spawning, under the lock used to admit writes. Rapid
+        // clicks cannot queue more dialogs, including while the shell is loading.
+        let choice = self.with(|s| {
+            if s.busy || self.picking.swap(1, Ordering::SeqCst) != 0 {
+                return None;
+            }
+            Some((s.files.get(file_key(kind)).cloned(), s.backup_dir.clone()))
         });
+        let Some((previous, backup_dir)) = choice else { return };
         std::thread::spawn(move || {
-            let d = rfd::FileDialog::new();
+            let mut claim = PickerClaim(Some(c.clone()));
+            // Don't leave the shell to reopen its recent location (which can
+            // be an unavailable removable drive or network share). Remember
+            // our own selection, otherwise start in a useful existing folder.
+            // All filesystem checks stay off the UI thread.
+            let home = std::env::var_os("USERPROFILE").or_else(|| std::env::var_os("HOME")).map(PathBuf::from);
+            let dir = picker_directory(kind, previous, backup_dir, home);
+            let d = if let Some(dir) = dir { dialog.set_directory(dir) } else { dialog };
             let d = match kind {
-                FileKind::Restore => d.set_title("Choose a backup").add_filter("Flash backups", &["bin"]).set_directory(&dir),
+                FileKind::Restore => d.set_title("Choose a backup").add_filter("Flash backups", &["bin"]),
                 FileKind::Firmware => d.set_title("Choose a firmware package").add_filter("Firmware packages", &["fwsc"]),
                 FileKind::Stock => d.set_title("Choose an official package (its stock bootloader is used)").add_filter("Firmware packages", &["fwsc"]),
                 FileKind::BootFile => d.set_title("Choose a bootloader file").add_filter("Bootloaders", &["boot"]),
             };
-            let picked = d.add_filter("All files", &["*"]).pick_file();
+            let picked = pick(d.add_filter("All files", &["*"]));
             if let Some(p) = &picked {
                 c.log(format!("{} chosen", p.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default()));
             }
@@ -751,11 +791,19 @@ impl Controller {
                     c.choices.fetch_add(1, Ordering::SeqCst);
                     s.files.insert(file_key(kind), p);
                 }
-                c.picking.fetch_sub(1, Ordering::SeqCst);
             });
+            // Planning is admitted (busy) before the claim is given back, so the
+            // window never shows the chooser enabled between the two: its focus
+            // returns after the planning, not before it and then lost to it. (A
+            // write can't be confirmed in between either: the claim, then busy,
+            // or a choice newer than the plan, refuses it.)
             if chosen {
                 c.replan();
             }
+            c.with(|_| {
+                claim.0 = None;
+                c.picking.fetch_sub(1, Ordering::SeqCst);
+            });
         });
     }
 
@@ -1027,4 +1075,107 @@ fn recent_backups(dir: &Path, n: usize) -> Vec<BackupInfo> {
         BackupInfo { name: p.file_name().unwrap().to_string_lossy().into_owned(), path: p,
                      time: time.format("%Y-%m-%d %H:%M").to_string(), firmware }
     }).collect()
+}
+
+/// The picker's claim, given back if its thread ends without giving it back
+/// itself (a panic in the file dialog): the window's controls would otherwise
+/// stay disabled until M-Flasher is restarted. (Only where panics unwind:
+/// release builds abort on a panic, so there a failing file dialog ends M-Flasher.)
+struct PickerClaim(Option<Controller>);
+
+impl Drop for PickerClaim {
+    fn drop(&mut self) {
+        if let Some(c) = self.0.take() {
+            c.picking.fetch_sub(1, Ordering::SeqCst);
+            c.ctx.request_repaint();
+        }
+    }
+}
+
+#[cfg(test)]
+mod picker_tests {
+    use super::*;
+    use std::sync::mpsc;
+
+    #[test]
+    fn missing_previous_restore_folder_falls_back_to_backups() {
+        let root = std::env::temp_dir().join(format!("m-flasher-picker-{}", std::process::id()));
+        let backups = root.join("backups");
+        let downloads = root.join("Downloads");
+        std::fs::create_dir_all(&backups).unwrap();
+        std::fs::create_dir_all(&downloads).unwrap();
+        let directory = |kind, previous| picker_directory(kind, Some(previous), backups.clone(), Some(root.clone()));
+        assert_eq!(directory(FileKind::Restore, root.join("removed-drive/old.bin")), Some(backups.clone()));
+        assert_eq!(directory(FileKind::Restore, downloads.join("old.bin")), Some(downloads.clone()));
+        assert_eq!(directory(FileKind::Firmware, root.join("removed-drive/old.fwsc")), Some(downloads));
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    fn wait_closed(c: &Controller) {
+        let start = std::time::Instant::now();
+        while c.picking() {
+            assert!(start.elapsed() < Duration::from_secs(5), "picker did not finish");
+            std::thread::sleep(Duration::from_millis(1));
+        }
+    }
+
+    #[test]
+    fn slow_picker_rejects_repeat_clicks_then_allows_retry_after_cancel() {
+        let c = Controller::idle(egui::Context::default());
+        c.with(|s| s.files.insert(file_key(FileKind::Firmware), PathBuf::from("before.fwsc")));
+        let (started_tx, started_rx) = mpsc::channel();
+        let (close_tx, close_rx) = mpsc::channel();
+        c.pick_file_with(FileKind::Firmware, rfd::FileDialog::new(), move |_| {
+            started_tx.send(()).unwrap();
+            close_rx.recv().unwrap();
+            None
+        });
+        assert!(c.picking(), "disabled before the worker starts");
+        assert!(c.snapshot().picking, "the window sees it");
+        started_rx.recv_timeout(Duration::from_secs(5)).unwrap();
+        // (a panic in a picker's thread wouldn't fail the test: duplicates report instead)
+        let (duplicate_tx, duplicate_rx) = mpsc::channel();
+        for _ in 0..20 {
+            let duplicate_tx = duplicate_tx.clone();
+            c.pick_file_with(FileKind::Restore, rfd::FileDialog::new(), move |_| {
+                duplicate_tx.send(()).unwrap();
+                None
+            });
+        }
+        assert_eq!(c.picking.load(Ordering::SeqCst), 1, "one claim");
+        assert!(duplicate_rx.recv_timeout(Duration::from_millis(200)).is_err(), "duplicate picker");
+        // Snapshotting and changing state still work while the picker waits.
+        assert!(!c.snapshot().busy);
+        assert_eq!(c.snapshot().file(FileKind::Firmware).as_deref(), Some("before.fwsc"));
+        close_tx.send(()).unwrap();
+        wait_closed(&c);
+        assert_eq!(c.snapshot().file(FileKind::Firmware).as_deref(), Some("before.fwsc"), "cancel preserves the choice");
+        c.pick_file_with(FileKind::Firmware, rfd::FileDialog::new(), |_| Some(PathBuf::from("test.fwsc")));
+        wait_closed(&c);
+        assert_eq!(c.snapshot().file(FileKind::Firmware).as_deref(), Some("test.fwsc"));
+    }
+
+    #[test]
+    fn picker_cannot_open_during_device_work() {
+        let c = Controller::idle(egui::Context::default());
+        c.with(|s| s.busy = true);
+        let (opened_tx, opened_rx) = mpsc::channel();
+        c.pick_file_with(FileKind::Firmware, rfd::FileDialog::new(), move |_| {
+            opened_tx.send(()).unwrap();
+            None
+        });
+        assert!(!c.picking());
+        assert!(opened_rx.recv_timeout(Duration::from_millis(200)).is_err(), "picker during work");
+    }
+
+    #[test]
+    fn a_picker_that_panics_gives_its_claim_back() {
+        let c = Controller::idle(egui::Context::default());
+        c.pick_file_with(FileKind::Firmware, rfd::FileDialog::new(), |_| panic!("file dialog failed"));
+        wait_closed(&c);
+        // and another can open
+        c.pick_file_with(FileKind::Firmware, rfd::FileDialog::new(), |_| Some(PathBuf::from("test.fwsc")));
+        wait_closed(&c);
+        assert_eq!(c.snapshot().file(FileKind::Firmware).as_deref(), Some("test.fwsc"));
+    }
 }
