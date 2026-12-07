@@ -85,6 +85,13 @@ pub struct App {
     /// Cached operation log: joining it on every animated repaint is wasteful.
     log_lines: Vec<String>,
     log_text: String,
+    /// A dialog was drawn in the last frame: its arrow keys are not passed on.
+    dialog_open: bool,
+    /// The dialog closed while an operation ran: focus goes back when it ends.
+    restore_after_busy: bool,
+    /// The selected operation key: focus goes there when the control that had it
+    /// before a dialog can no longer take it.
+    selected_operation: Option<egui::Id>,
     fonts: crate::fonts::Fonts,
 }
 
@@ -114,6 +121,9 @@ impl App {
             last_input_was_pointer: false,
             log_lines: vec![],
             log_text: String::new(),
+            dialog_open: false,
+            restore_after_busy: false,
+            selected_operation: None,
             fonts,
         }
     }
@@ -137,6 +147,28 @@ fn accessible_control(
     state: ControlState,
     selected: Option<bool>,
 ) -> Response {
+    let response = accessible_key(ui, rect, id, typ, label, state, selected);
+    if state.exposed && response.has_focus() {
+        ui.painter().rect_stroke(
+            rect.expand(3.0),
+            CornerRadius::same(3),
+            Stroke::new(2.0, INK),
+            StrokeKind::Outside,
+        );
+    }
+    response
+}
+
+/// An `accessible_control` drawn with `key()`, which draws its focus ring.
+fn accessible_key(
+    ui: &egui::Ui,
+    rect: Rect,
+    id: impl Hash + Debug,
+    typ: WidgetType,
+    label: impl Into<String>,
+    state: ControlState,
+    selected: Option<bool>,
+) -> Response {
     let response = ui.interact(rect, ui.id().with(id), if state.enabled { Sense::click() } else { Sense::hover() });
     let label = label.into();
     response.widget_info(|| match selected {
@@ -145,14 +177,6 @@ fn accessible_control(
     });
     if !state.exposed {
         ui.ctx().accesskit_node_builder(response.id, |node| node.set_hidden());
-    }
-    if state.exposed && response.has_focus() {
-        ui.painter().rect_stroke(
-            rect.expand(3.0),
-            CornerRadius::same(3),
-            Stroke::new(2.0, INK),
-            StrokeKind::Outside,
-        );
     }
     response
 }
@@ -309,16 +333,19 @@ fn right_aligned_button_layout(widths: &[f32], right: f32, gap: f32) -> Vec<(f32
     layout
 }
 
-fn restore_focus_after_dialog(ui: &egui::Ui, previous: &mut Option<egui::Id>) {
+fn restore_focus_after_dialog(ui: &egui::Ui, previous: &mut Option<egui::Id>, fallback: Option<egui::Id>) {
     let Some(previous) = previous.take() else {
         return;
     };
-    let focus = Some(previous)
-        .filter(|id| {
-            ui.ctx()
-                .read_response(*id)
-                .is_some_and(|response| response.enabled() && response.sense.is_focusable())
-        })
+    let focusable = |id: &egui::Id| {
+        ui.ctx()
+            .read_response(*id)
+            .is_some_and(|response| response.enabled() && response.sense.is_focusable())
+    };
+    let focus = [Some(previous), fallback]
+        .into_iter()
+        .flatten()
+        .find(focusable)
         .unwrap_or_else(|| ui.id().with("about"));
     ui.memory_mut(|memory| memory.request_focus(focus));
 }
@@ -333,6 +360,22 @@ fn remember_dialog_focus(
         *previous = (!pointer).then(|| ui.memory(|memory| memory.focused())).flatten();
         *prepared = true;
     }
+}
+
+/// egui moves focus with the arrow keys to the nearest control in that
+/// direction. In a dialog that is the lit key (WRITE, YES, the model), so ↓
+/// then Enter from the dialog's text would confirm it: dialogs are moved
+/// through with Tab only.
+fn drop_arrow_keys(raw_input: &mut egui::RawInput) {
+    raw_input.events.retain(|event| {
+        !matches!(
+            event,
+            egui::Event::Key {
+                key: egui::Key::ArrowUp | egui::Key::ArrowDown | egui::Key::ArrowLeft | egui::Key::ArrowRight,
+                ..
+            }
+        )
+    });
 }
 
 fn should_focus_dialog(pointer_input: bool, focused_dialog: Option<&str>, dialog: &str) -> bool {
@@ -382,6 +425,12 @@ fn prompt(s: &Shared) -> String {
 }
 
 impl eframe::App for App {
+    fn raw_input_hook(&mut self, _ctx: &egui::Context, raw_input: &mut egui::RawInput) {
+        if self.dialog_open {
+            drop_arrow_keys(raw_input);
+        }
+    }
+
     fn ui(&mut self, ui: &mut egui::Ui, _frame: &mut eframe::Frame) {
         let st = self.ctl.snapshot();
         let ctx = ui.ctx().clone();
@@ -400,6 +449,12 @@ impl eframe::App for App {
             self.last_input_was_pointer = true;
         } else if non_pointer_input {
             self.last_input_was_pointer = false;
+        }
+        if self.restore_after_busy && (pointer_clicked || non_pointer_input) && !self.dialog_open {
+            // the user moved on while the operation ran: leave focus where they put it
+            self.restore_after_busy = false;
+            self.dialog_focus_prepared = false;
+            self.dialog_return_focus = None;
         }
         let screen = ctx.content_rect();
         let s = (screen.width() / W).min(screen.height() / H);
@@ -432,6 +487,9 @@ impl eframe::App for App {
         let active = !modal && !busy; // clicks allowed
         let button = |id: &str, label: &str, r: Rect, enabled: bool| {
             accessible_control(ui, r, id, WidgetType::Button, label, ControlState { enabled, exposed: !modal }, None)
+        };
+        let key_button = |id: &str, label: &str, r: Rect, enabled: bool| {
+            accessible_key(ui, r, id, WidgetType::Button, label, ControlState { enabled, exposed: !modal }, None)
         };
 
         // ---- background ----
@@ -581,6 +639,7 @@ impl eframe::App for App {
         }
 
         // ---- operation keys ----
+        self.selected_operation = None;
         p.label(38.0, 510.0, "OPERATIONS", Some(891.0));
         let keys = [
             (Mode::Backup, "BACKUP", "FULL FLASH", Icon::Backup),
@@ -595,7 +654,7 @@ impl eframe::App for App {
             let on = dev.is_some() && st.mode == *mode;
             let enabled = dev.is_some() && active;
             let label = format!("{t1} {t2}");
-            let response = accessible_control(
+            let response = accessible_key(
                 ui,
                 r,
                 format!("op{i}"),
@@ -605,6 +664,9 @@ impl eframe::App for App {
                 Some(on),
             );
             key(&p, r, on, response.hovered() && enabled, !enabled && !on, response.has_focus());
+            if on {
+                self.selected_operation = Some(response.id);
+            }
             draw_icon(&p, *icon, x + 22.0, 543.0, 34.0, KEYINK);
             p.text(x + 70.0, 549.0, Align2::LEFT_CENTER, t1, "cond", 21.0, KEYINK, 1.6);
             p.text(x + 70.0, 571.0, Align2::LEFT_CENTER, t2, "cond", 21.0, KEYINK, 1.6);
@@ -635,7 +697,7 @@ impl eframe::App for App {
             p.text_fit(214.0, 674.0, &txt, "plex", 17.0, 490.0, col, 0.0);
             let br = board.r(728.0, 655.0, 146.0, 38.0);
             let accessible_label = format!("{button}. {label}: {txt}");
-            let response = accessible_control(
+            let response = accessible_key(
                 ui,
                 br,
                 id,
@@ -779,7 +841,7 @@ impl eframe::App for App {
                     let w = t.len() as f32 * 9.5 + 36.0;
                     let r = board.r(x, 655.0, w, 38.0);
                     let selected = st.boot_source == *src;
-                    let response = accessible_control(
+                    let response = accessible_key(
                         ui,
                         r,
                         ("boot-source", t),
@@ -817,7 +879,7 @@ impl eframe::App for App {
                             ("Choose bootloader file", "Bootloader file")
                         };
                         let accessible_label = format!("{choose_label}. {value_label}: {txt}");
-                        let response = button("choosebootfile", &accessible_label, br, active);
+                        let response = key_button("choosebootfile", &accessible_label, br, active);
                         key(&p, br, false, response.hovered() && active, !active, response.has_focus());
                         p.text(801.0, 727.0, Align2::CENTER_CENTER, "CHOOSE FILE", "cond", 18.0, KEYINK, 1.6);
                         if response.clicked() {
@@ -841,7 +903,7 @@ impl eframe::App for App {
             (_, Mode::Restore) => "REVIEW & RESTORE",
             _ => "REVIEW & FLASH",
         };
-        let primary = button("primary", label, pr, active && ready);
+        let primary = key_button("primary", label, pr, active && ready);
         key(&p, pr, false, primary.hovered() && active && ready, !(active && ready), primary.has_focus());
         let lw = p.measure(label, "cond", 32.0, 3.0);
         let lx = 38.0 + (853.0 - lw - 48.0) / 2.0;
@@ -1098,6 +1160,7 @@ impl App {
 
     fn dialogs(&mut self, ui: &mut egui::Ui, p: &Painter, st: &Shared, line: &str) {
         let (board, painter) = (p.b, p.p);
+        self.dialog_open = false;
         let ctl = self.ctl.clone();
         // lines to choose one of, under the text (the Port dialog's ports)
         let mut choices: Vec<String> = vec![];
@@ -1124,8 +1187,16 @@ impl App {
                 Dialog::None => {
                     self.focused_dialog = None;
                     if self.dialog_focus_prepared {
-                        restore_focus_after_dialog(ui, &mut self.dialog_return_focus);
+                        if st.busy && !self.last_input_was_pointer {
+                            // (a write started from the review, or planning after an alert):
+                            // the control that had focus is disabled until the operation
+                            // ends, so focus goes back then rather than to another control
+                            self.restore_after_busy = true;
+                            return;
+                        }
+                        restore_focus_after_dialog(ui, &mut self.dialog_return_focus, self.selected_operation);
                         self.dialog_focus_prepared = false;
+                        self.restore_after_busy = false;
                     }
                     return;
                 }
@@ -1188,6 +1259,7 @@ impl App {
                 }
             }
         };
+        self.dialog_open = true;
         let screen = painter.clip_rect();
         painter.rect_filled(screen, CornerRadius::ZERO, Color32::from_black_alpha(160));
         let accessible_body = body.iter().map(|(text, _)| text.as_str()).filter(|text| !text.is_empty()).collect::<Vec<_>>().join(" ");
@@ -1220,11 +1292,18 @@ impl App {
             ("dialog-text", title),
             &dialog_accessible,
         );
+        // A dialog opened after pointer input isn't focused (no focus ring for
+        // mouse users), so an alert the program raises then would go unheard:
+        // it is announced instead. With the keyboard, focusing it announces it.
+        let announce = st.alert.is_some() && self.last_input_was_pointer;
         ui.ctx().accesskit_node_builder(dialog_text.id, |node| {
             node.set_role(egui::accesskit::Role::Dialog);
             node.clear_value();
             node.set_label(dialog_accessible.clone());
             node.set_modal();
+            if announce {
+                node.set_live(egui::accesskit::Live::Assertive);
+            }
         });
         remember_dialog_focus(
             ui,
@@ -1300,7 +1379,7 @@ impl App {
             let r = board.r(x, top + h - 78.0, w, 52.0);
             let typ = if matches!(code, 7 | 8) { WidgetType::Link } else { WidgetType::Button };
             let spoken = if *code == 2 { format!("Write {} sectors", st.plan.as_ref().map(|p| p.count).unwrap_or(0)) } else { label.to_string() };
-            let resp = accessible_control(
+            let resp = accessible_key(
                 &dialog_ui,
                 r,
                 ("dlg", *label),
@@ -1863,19 +1942,77 @@ mod accessibility_tests {
             );
 
             let mut previous = Some(opener.id);
-            restore_focus_after_dialog(ui, &mut previous);
+            restore_focus_after_dialog(ui, &mut previous, None);
             assert!(ui.memory(|memory| memory.has_focus(opener.id)));
 
+            let selected = accessible_control(
+                ui,
+                Rect::from_min_size(pos2(10.0, 90.0), vec2(180.0, 30.0)),
+                "selected-operation",
+                WidgetType::RadioButton,
+                "Restore full flash",
+                ControlState { enabled: true, exposed: true },
+                Some(true),
+            );
             let mut missing = Some(egui::Id::new("missing-dialog-opener"));
-            restore_focus_after_dialog(ui, &mut missing);
+            restore_focus_after_dialog(ui, &mut missing, Some(selected.id));
+            assert!(ui.memory(|memory| memory.has_focus(selected.id)));
+
+            let mut missing = Some(egui::Id::new("missing-dialog-opener"));
+            restore_focus_after_dialog(ui, &mut missing, None);
             assert!(ui.memory(|memory| memory.has_focus(about.id)));
 
             ui.memory_mut(|memory| memory.surrender_focus(about.id));
             let mut mouse_opened = None;
-            restore_focus_after_dialog(ui, &mut mouse_opened);
+            restore_focus_after_dialog(ui, &mut mouse_opened, None);
             assert!(ui.memory(|memory| memory.focused()).is_none());
         });
         output.textures_delta.clear();
+    }
+
+    #[test]
+    fn arrow_keys_do_not_move_focus_in_a_dialog() {
+        // the dialog's text, with the lit key below it
+        fn frame(context: &egui::Context, events: Vec<egui::Event>, dialog: bool) -> (egui::Id, egui::Id) {
+            let mut input = egui::RawInput { events, ..Default::default() };
+            if dialog {
+                drop_arrow_keys(&mut input);
+            }
+            let mut ids = (egui::Id::NULL, egui::Id::NULL);
+            let mut output = context.run_ui(input, |ui| {
+                let text = accessible_text(ui, Rect::from_min_size(pos2(10.0, 10.0), vec2(300.0, 60.0)), "dialog-text", "REVIEW");
+                let write = accessible_key(
+                    ui,
+                    Rect::from_min_size(pos2(160.0, 90.0), vec2(150.0, 40.0)),
+                    "write",
+                    WidgetType::Button,
+                    "Write 12 sectors",
+                    ControlState { enabled: true, exposed: true },
+                    None,
+                );
+                ids = (text.id, write.id);
+            });
+            output.textures_delta.clear();
+            ids
+        }
+        let down = || vec![egui::Event::Key {
+            key: egui::Key::ArrowDown,
+            physical_key: None,
+            pressed: true,
+            repeat: false,
+            modifiers: egui::Modifiers::NONE,
+        }];
+        for dialog in [false, true] {
+            let context = egui::Context::default();
+            let (text, write) = frame(&context, vec![], dialog);
+            context.memory_mut(|memory| memory.request_focus(text));
+            frame(&context, vec![], dialog);
+            assert!(context.memory(|memory| memory.has_focus(text)));
+            frame(&context, down(), dialog);
+            frame(&context, vec![], dialog);
+            // egui's own behaviour, which a dialog must not have
+            assert_eq!(context.memory(|memory| memory.has_focus(write)), !dialog);
+        }
     }
 
     #[test]
