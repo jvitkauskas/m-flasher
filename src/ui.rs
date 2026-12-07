@@ -512,8 +512,9 @@ impl eframe::App for App {
         let modal = self.dialog != Dialog::None || st.alert.is_some() || st.suggest_boot.is_some();
         let picking = self.ctl.picking();
         self.was_picking = picking;
-        if !picking && modal && !self.dialog_focus_prepared {
-            // (an alert as the file dialog closed: focus goes back to its key after it)
+        if modal && !self.dialog_focus_prepared {
+            // (an alert while the file dialog is open or as it closes: focus goes back
+            // to its key after the alert, and after the file dialog)
             if let Some(id) = self.picker_return_focus.take() {
                 self.dialog_return_focus = Some(id);
                 self.dialog_focus_prepared = true;
@@ -823,7 +824,7 @@ impl eframe::App for App {
             }
             (_, Mode::Restore) => {
                 if file_row(&p, "BACKUP FILE", st.file(FileKind::Restore), "CHOOSE FILE", "chooserestore") {
-                    self.picker_opened(ui.id().with("chooserestore"));
+                    self.picker_opened(ui, ui.id().with("chooserestore"));
                     self.ctl.choose_file(FileKind::Restore, rfd::FileDialog::new().set_parent(frame));
                 }
                 let chosen = st.file(FileKind::Restore);
@@ -870,7 +871,7 @@ impl eframe::App for App {
             }
             (_, Mode::Firmware) => {
                 if file_row(&p, "FIRMWARE FILE", st.file(FileKind::Firmware), "CHOOSE FILE", "choosefw") {
-                    self.picker_opened(ui.id().with("choosefw"));
+                    self.picker_opened(ui, ui.id().with("choosefw"));
                     self.ctl.choose_file(FileKind::Firmware, rfd::FileDialog::new().set_parent(frame));
                 }
                 p.text(56.0, 743.0, Align2::LEFT_CENTER, "The unit's bootloader is kept. To change it, use FLASH BOOTLOADER.", "plex", 14.0, DIM, 0.0);
@@ -932,7 +933,7 @@ impl eframe::App for App {
                         key(&p, br, false, response.hovered() && active, !active, response.has_focus());
                         p.text(801.0, 727.0, Align2::CENTER_CENTER, if picking { "CHOOSING…" } else { "CHOOSE FILE" }, "cond", 18.0, KEYINK, 1.6);
                         if response.clicked() {
-                            self.picker_opened(response.id);
+                            self.picker_opened(ui, response.id);
                             self.ctl.choose_file(kind, rfd::FileDialog::new().set_parent(frame));
                         }
                     }
@@ -1062,8 +1063,13 @@ impl App {
     /// A file dialog is opened from the key `id`: with the keyboard (or a screen
     /// reader's action), focus goes back to it when the dialog closes, as the key
     /// is disabled, and loses focus, while the dialog is open.
-    fn picker_opened(&mut self, id: egui::Id) {
+    fn picker_opened(&mut self, ui: &egui::Ui, id: egui::Id) {
         self.picker_return_focus = (!self.last_input_was_pointer).then_some(id);
+        if !self.last_input_was_pointer {
+            // (a screen reader's click can activate it while focus is elsewhere:
+            // focus moves to it, as a key press there would have it)
+            ui.memory_mut(|memory| memory.request_focus(id));
+        }
         // (the dialog is open from this frame on: no return in this frame)
         self.was_picking = true;
     }
@@ -1260,10 +1266,11 @@ impl App {
                         self.restore_after_busy = false;
                     }
                     if self.dialog_focus_prepared {
-                        if st.busy {
-                            // (a write started from the review, or planning after an alert):
-                            // the control that had focus is disabled until the operation
-                            // ends, so focus goes back then rather than to another control
+                        if st.busy || self.was_picking {
+                            // (a write started from the review, planning after an alert, or
+                            // a file dialog still open): the control that had focus is
+                            // disabled until it ends, so focus goes back then rather than
+                            // to another control
                             self.restore_after_busy = true;
                             return;
                         }

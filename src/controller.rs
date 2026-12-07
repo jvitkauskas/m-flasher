@@ -783,12 +783,19 @@ impl Controller {
                     c.choices.fetch_add(1, Ordering::SeqCst);
                     s.files.insert(file_key(kind), p);
                 }
-                claim.0 = None;
-                c.picking.fetch_sub(1, Ordering::SeqCst);
             });
+            // Planning is admitted (busy) before the claim is given back, so the
+            // window never shows the chooser enabled between the two: its focus
+            // returns after the planning, not before it and then lost to it. (A
+            // write can't be confirmed in between either: the claim, then busy,
+            // or a choice newer than the plan, refuses it.)
             if chosen {
                 c.replan();
             }
+            c.with(|_| {
+                claim.0 = None;
+                c.picking.fetch_sub(1, Ordering::SeqCst);
+            });
         });
     }
 
