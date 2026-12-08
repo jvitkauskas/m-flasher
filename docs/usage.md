@@ -23,7 +23,7 @@ and pick the M-Flasher entry:
 
 Please open an issue with the threat's name.
 
-**macOS** (11 or newer, Apple silicon and Intel). Open
+**macOS** (Apple silicon: 11 or newer; Intel: 10.13 High Sierra or newer). Open
 `M-Flasher-…-macos.dmg` and drag M-Flasher to Applications. The first time
 macOS asks whether to open an app downloaded from the Internet: **Open**. When
 the app finds the unit:
