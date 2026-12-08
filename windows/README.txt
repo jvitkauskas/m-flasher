@@ -18,6 +18,10 @@ Pro / Elite, and install m-bootloader.
 3. Start with "Back up the whole flash". Backups go to
    Documents\M-Flasher\backups.
 
+If the graphics driver can't draw the window, M-Flasher draws it in
+software instead, by itself. To always do so, set the environment variable
+MFLASHER_SOFTWARE_DRAWING to 1 (0, or removing it, turns it off again).
+
 Microsoft Defender
 ------------------
 New versions are reported to Microsoft as false alarms when they are

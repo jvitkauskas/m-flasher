@@ -48,7 +48,7 @@ fn main() {
     if let Err(e) = ui::run() {
         eprintln!("cannot open the window: {e}");
         #[cfg(windows)]
-        window_error(&e.to_string());
+        window_error(&e);
         std::process::exit(1);
     }
 }
@@ -57,11 +57,17 @@ fn main() {
 /// doesn't appear. Rare: Windows draws Direct3D 12 in software without a driver
 /// that has it.
 #[cfg(windows)]
-fn window_error(error: &str) {
+fn window_error(error: &ui::WindowError) {
     use windows_sys::Win32::UI::WindowsAndMessaging::{MB_ICONERROR, MB_OK, MessageBoxW};
     let wide = |s: &str| s.encode_utf16().chain(std::iter::once(0)).collect::<Vec<u16>>();
+    // only where drawing failed, not (say) the window itself
+    let software = if error.software && matches!(error.error, eframe::Error::Wgpu(_)) {
+        " Windows' own software Direct3D 12 (WARP) failed too."
+    } else {
+        ""
+    };
     let text = format!(
-        "Cannot open the window: {error}\n\nIt is drawn with Direct3D 12, which Windows 10 and 11 provide even without a graphics driver that has it.\n\nThe command line works without it: M-Flasher --help"
+        "Cannot open the window: {error}\n\nIt is drawn with Direct3D 12, which Windows 10 and 11 provide even without a graphics driver that has it.{software}\n\nThe command line works without it: M-Flasher --help"
     );
     // SAFETY: both are valid NUL-terminated strings; no owner window
     unsafe { MessageBoxW(std::ptr::null_mut(), wide(&text).as_ptr(), wide("M-Flasher").as_ptr(), MB_ICONERROR | MB_OK) };
