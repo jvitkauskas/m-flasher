@@ -1559,7 +1559,47 @@ const ICON: &[u8] = if cfg!(target_os = "macos") {
     include_bytes!("../linux/m-flasher.png")
 };
 
-pub fn run() -> eframe::Result {
+/// Why the window could not open.
+pub struct WindowError {
+    pub error: eframe::Error,
+    /// Windows: the graphics driver's Direct3D 12 error, when WARP was tried after it.
+    pub driver: Option<String>,
+    /// Windows: whether WARP was used, after the driver's failed or chosen.
+    pub software: bool,
+}
+
+impl std::fmt::Display for WindowError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match &self.driver {
+            Some(driver) => write!(f, "{driver}; with Windows' software Direct3D 12 (WARP): {}", self.error),
+            None => write!(f, "{}", self.error),
+        }
+    }
+}
+
+/// Opens the window and runs until it is closed. Windows: when the graphics
+/// driver's Direct3D 12 fails to open it (#71: "Parent device is lost"), it is
+/// opened again with WARP, Windows' own software Direct3D 12. eframe keeps the
+/// event loop, so this works within the process; the app isn't created before
+/// the device is, so nothing of the first attempt is left running.
+pub fn run() -> Result<(), WindowError> {
+    #[cfg(windows)]
+    {
+        let chosen = software_drawing_chosen();
+        match run_with(chosen) {
+            Err(driver @ eframe::Error::Wgpu(_)) if !chosen => {
+                eprintln!("the graphics driver's Direct3D 12 failed ({driver}): drawing with WARP");
+                run_with(true).map_err(|error| WindowError { error, driver: Some(driver.to_string()), software: true })
+            }
+            r => r.map_err(|error| WindowError { error, driver: None, software: chosen }),
+        }
+    }
+    #[cfg(not(windows))]
+    run_with(false).map_err(|error| WindowError { error, driver: None, software: false })
+}
+
+#[cfg_attr(not(windows), allow(unused_variables))]
+fn run_with(software: bool) -> eframe::Result {
     let options = eframe::NativeOptions {
         viewport: egui::ViewportBuilder::default()
             .with_title("M-Flasher")
@@ -1570,25 +1610,30 @@ pub fn run() -> eframe::Result {
             // ours (macos/icon.svg), not egui's: the Dock and taskbars show it
             .with_icon(eframe::icon_data::from_png_bytes(ICON).unwrap_or_default()),
         #[cfg(windows)]
-        wgpu_options: wgpu_options(),
+        wgpu_options: wgpu_options(software),
         ..Default::default()
     };
     eframe::run_native("M-Flasher", options, Box::new(|cc| Ok(Box::new(App::new(cc)))))
 }
 
-/// Set (to anything): the window is drawn with WARP, Windows' own software
-/// Direct3D 12, not the graphics driver's. M-Flasher restarts itself with it
-/// when the driver's fails to open the window (#71: "Parent device is lost").
+/// Set to 1: the window is drawn with WARP, Windows' own software Direct3D 12,
+/// from the start, not with the graphics driver's (unset, or 0: only after the
+/// driver's fails).
 #[cfg(windows)]
-pub const SOFTWARE_DRAWING: &str = "MFLASHER_SOFTWARE_DRAWING";
+const SOFTWARE_DRAWING: &str = "MFLASHER_SOFTWARE_DRAWING";
+
+#[cfg(windows)]
+fn software_drawing_chosen() -> bool {
+    std::env::var(SOFTWARE_DRAWING).is_ok_and(|v| !v.is_empty() && v != "0")
+}
 
 /// Windows: Direct3D 12 (the only backend built in); on a laptop with two
 /// GPUs, the integrated one, which drives the display (a panel needs no more),
-/// or WARP with SOFTWARE_DRAWING; and Windows' own shader compiler, so that no
+/// or WARP (`software`); and Windows' own shader compiler, so that no
 /// dxcompiler.dll is looked for. The WGPU_* environment variables still override
 /// each.
 #[cfg(windows)]
-fn wgpu_options() -> eframe::egui_wgpu::WgpuConfiguration {
+fn wgpu_options(software: bool) -> eframe::egui_wgpu::WgpuConfiguration {
     use eframe::egui_wgpu::{WgpuConfiguration, WgpuSetup, WgpuSetupCreateNew};
     use eframe::wgpu;
     let mut setup = WgpuSetupCreateNew::without_display_handle();
@@ -1596,8 +1641,8 @@ fn wgpu_options() -> eframe::egui_wgpu::WgpuConfiguration {
     setup.instance_descriptor.backend_options.dx12.shader_compiler =
         wgpu::Dx12Compiler::from_env().unwrap_or(wgpu::Dx12Compiler::Fxc);
     setup.power_preference = wgpu::PowerPreference::from_env().unwrap_or(wgpu::PowerPreference::LowPower);
-    if std::env::var_os(SOFTWARE_DRAWING).is_some() {
-        // every Windows 10 and 11 has it, listed as a CPU adapter
+    if software {
+        // Windows 10 (1709 or newer) and 11 have it, listed as a CPU adapter
         setup.native_adapter_selector = Some(std::sync::Arc::new(|adapters: &[wgpu::Adapter], _: Option<&wgpu::Surface<'_>>| {
             adapters.iter().find(|a| a.get_info().device_type == wgpu::DeviceType::Cpu).cloned()
                 .ok_or_else(|| "Windows' software Direct3D 12 (WARP) was not found".to_string())

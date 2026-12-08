@@ -48,35 +48,20 @@ fn main() {
     if let Err(e) = ui::run() {
         eprintln!("cannot open the window: {e}");
         #[cfg(windows)]
-        if matches!(e, eframe::Error::Wgpu(_)) && software_drawing_instead() {
-            std::process::exit(0);
-        }
-        #[cfg(windows)]
-        window_error(&e.to_string());
+        window_error(&e);
         std::process::exit(1);
     }
-}
-
-/// The graphics driver's Direct3D 12 failed: start M-Flasher again, drawing with
-/// Windows' own software Direct3D 12 (WARP). A second start is needed, as the
-/// window library can't be started twice in one process. Whether it was started.
-#[cfg(windows)]
-fn software_drawing_instead() -> bool {
-    if std::env::var_os(ui::SOFTWARE_DRAWING).is_some() {
-        return false;
-    }
-    let Ok(exe) = std::env::current_exe() else { return false };
-    std::process::Command::new(exe).env(ui::SOFTWARE_DRAWING, "1").spawn().is_ok()
 }
 
 /// A windows-subsystem app has no console to print to: without this, it just
 /// doesn't appear. Rare: Windows draws Direct3D 12 in software without a driver
 /// that has it.
 #[cfg(windows)]
-fn window_error(error: &str) {
+fn window_error(error: &ui::WindowError) {
     use windows_sys::Win32::UI::WindowsAndMessaging::{MB_ICONERROR, MB_OK, MessageBoxW};
     let wide = |s: &str| s.encode_utf16().chain(std::iter::once(0)).collect::<Vec<u16>>();
-    let software = if std::env::var_os(ui::SOFTWARE_DRAWING).is_some() {
+    // only where drawing failed, not (say) the window itself
+    let software = if error.software && matches!(error.error, eframe::Error::Wgpu(_)) {
         " Windows' own software Direct3D 12 (WARP) failed too."
     } else {
         ""
