@@ -1,7 +1,15 @@
 #!/bin/sh
-# Makes M-Flasher.app (ad-hoc signed: no Apple certificate) and the disk image
-# M-Flasher-VERSION-macos.dmg from an m-flasher binary. macOS only.
+# Makes M-Flasher.app and the disk image M-Flasher-VERSION-macos.dmg from an
+# m-flasher binary. macOS only.
 #   macos/package.sh target/release/m-flasher 0.3.0 [OUTDIR]
+#
+# Signed ad-hoc unless MACOS_SIGNING_IDENTITY names a Developer ID Application
+# certificate in the keychain ("Developer ID Application: NAME (TEAM)"): then
+# the app and the disk image are signed with it, the app with the hardened
+# runtime, and the disk image is notarized by Apple and its ticket stapled to
+# it, if notarytool's credentials are given: NOTARY_KEY (an App Store Connect
+# API key's .p8 file), NOTARY_KEY_ID and NOTARY_ISSUER_ID, or NOTARY_PROFILE
+# (a profile saved with `xcrun notarytool store-credentials`).
 set -e
 bin=$(cd "$(dirname "$1")" && pwd)/$(basename "$1")
 version=$2
@@ -46,8 +54,13 @@ cat > "$app/Contents/Info.plist" <<EOF
 </plist>
 EOF
 plutil -lint "$app/Contents/Info.plist"
-codesign --force --sign - "$app"
+if [ -n "$MACOS_SIGNING_IDENTITY" ]; then
+  codesign --force --options runtime --timestamp --sign "$MACOS_SIGNING_IDENTITY" "$app"
+else
+  codesign --force --sign - "$app"
+fi
 codesign --verify --deep --strict --verbose=2 "$app"
+codesign --display --verbose=2 "$app"
 
 # the disk image: the app, a shortcut to Applications, and the instructions
 # in the background (dmgbuild, from a virtual environment with pinned hashes;
@@ -88,4 +101,38 @@ dmgbuild.build_dmg(dmg, 'M-Flasher', settings={
 EOF
 rm -rf "$out/venv"
 hdiutil verify "$dmg"
+
+if [ -n "$MACOS_SIGNING_IDENTITY" ]; then
+  codesign --force --timestamp --sign "$MACOS_SIGNING_IDENTITY" "$dmg"
+  codesign --verify --strict --verbose=2 "$dmg"
+  if [ -n "$NOTARY_PROFILE" ]; then
+    set -- --keychain-profile "$NOTARY_PROFILE"
+  elif [ -n "$NOTARY_KEY" ]; then
+    set -- --key "$NOTARY_KEY" --key-id "$NOTARY_KEY_ID" --issuer "$NOTARY_ISSUER_ID"
+  else
+    set --
+  fi
+  if [ $# -gt 0 ]; then
+    # notarytool waits for Apple's verdict, usually a few minutes; a rejected
+    # submission's log says why
+    result="$out/notarization.json"
+    xcrun notarytool submit "$dmg" "$@" --wait --output-format json > "$result" || true
+    cat "$result"; echo
+    id=$(plutil -extract id raw -o - "$result")
+    status=$(plutil -extract status raw -o - "$result")
+    if [ "$status" != Accepted ]; then
+      xcrun notarytool log "$id" "$@"
+      echo "notarization: $status" >&2
+      exit 1
+    fi
+    rm "$result"
+    xcrun stapler staple "$dmg"
+    xcrun stapler validate "$dmg"
+    # what Gatekeeper will say: "accepted, source=Notarized Developer ID"
+    spctl --assess --type open --context context:primary-signature --verbose=2 "$dmg"
+    spctl --assess --type execute --verbose=2 "$app"
+  else
+    echo "not notarized: no NOTARY_PROFILE or NOTARY_KEY" >&2
+  fi
+fi
 ls -l "$dmg"

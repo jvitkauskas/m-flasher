@@ -35,8 +35,8 @@ the unit is broken. For Windows, macOS and Linux.
 1. Download M-Flasher from the
    [download page](https://jvitkauskas.github.io/m-apps/flasher/), which picks
    the file for your system (all files are in the [releases](../../releases)),
-   and follow its short instructions. The apps are not signed, so the first
-   start needs one extra confirmation ([why](#support)).
+   and follow its short instructions. The Windows app is not signed yet, so
+   its first start needs one extra confirmation ([why](#support)).
 2. Put the unit in **download mode** and connect it with a USB data cable:
    - with the unit running normally (M-VAVE's firmware or Felucca), just
      connect it: M-Flasher finds it on USB MIDI and its **DOWNLOAD MODE**
@@ -61,12 +61,12 @@ a recovery menu for when the firmware does not start.
 
 ## Support
 
-M-Flasher is free. Its apps aren't signed yet: that's why Windows and macOS
-ask for an extra confirmation the first time, and partly why Microsoft Defender
-sometimes takes a new release for a threat. Signing for Windows is on its way,
-free of charge ([code signing policy](#code-signing-policy)). Signing for macOS
-needs Apple's developer program, $99 every year: donations go to that first,
-and what's left after a year's signing goes to the next.
+M-Flasher is free. The macOS app is signed and notarized through Apple's
+developer program, $99 every year: donations go to that first, and what's left
+after a year's signing goes to the next. The Windows app isn't signed yet:
+that's why Windows asks for an extra confirmation the first time, and partly
+why Microsoft Defender sometimes takes a new release for a threat. Signing for
+Windows is on its way, free of charge ([code signing policy](#code-signing-policy)).
 
 [Sponsor on GitHub](https://github.com/sponsors/jvitkauskas) ·
 [Donate on Ko-fi](https://ko-fi.com/jvitkauskas)
