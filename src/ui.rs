@@ -69,6 +69,8 @@ pub struct App {
     /// When an inactive key was last pressed: the LCD's bottom line, which
     /// says what is needed, flashes for a moment.
     nudged: f64,
+    /// When the operation log was last copied: COPY says COPIED for a moment.
+    log_copied: f64,
     /// m-bootloader was accepted when recommended: its review opens once planned.
     review_when_planned: bool,
     /// The port chosen in the Port dialog.
@@ -107,6 +109,9 @@ pub struct App {
 const SPONSORS: &str = "https://github.com/sponsors/jvitkauskas";
 const KO_FI: &str = "https://ko-fi.com/jvitkauskas";
 
+/// How long COPY says COPIED after the operation log is copied (s).
+const LOG_COPIED: f64 = 1.5;
+
 /// How long the LCD's bottom line flashes after an inactive key is pressed (s).
 const NUDGE: f64 = 1.2;
 
@@ -121,6 +126,7 @@ impl App {
             dialog,
             noise: None,
             nudged: f64::NEG_INFINITY,
+            log_copied: f64::NEG_INFINITY,
             review_when_planned: false,
             port_pick: String::new(),
             focused_dialog: None,
@@ -1002,7 +1008,20 @@ impl eframe::App for App {
         }
 
         // ---- log ----
-        p.label(496.0, 884.0, "OPERATION LOG", Some(840.0));
+        p.label(496.0, 884.0, "OPERATION LOG", Some(774.0));
+        // the whole log to the clipboard, to paste into an issue (#79)
+        let copied = now - self.log_copied < LOG_COPIED;
+        let (copy_text, copy_label) = if copied { ("COPIED", "Operation log copied") } else { ("COPY", "Copy operation log") };
+        let copy_ink = if copied { MINT } else if st.log.is_empty() { DIM } else { hex(0xa9d8e6) };
+        p.text(836.0, 884.0, Align2::RIGHT_CENTER, copy_text, "tech", 12.0, copy_ink, 1.5);
+        // nothing to copy after CLEAR: the clipboard is left alone
+        if button("copylog", copy_label, board.r(784.0, 874.0, 56.0, 20.0), !modal && !st.log.is_empty()).clicked() {
+            ctx.copy_text(st.log.join("\n"));
+            self.log_copied = now;
+        }
+        if copied {
+            ctx.request_repaint_after(std::time::Duration::from_secs_f64(LOG_COPIED - (now - self.log_copied)));
+        }
         p.text(891.0, 884.0, Align2::RIGHT_CENTER, "CLEAR", "tech", 12.0, hex(0xa9d8e6), 1.5);
         if button("clearlog", "Clear operation log", board.r(850.0, 874.0, 42.0, 20.0), !modal).clicked() {
             self.ctl.clear_log();
