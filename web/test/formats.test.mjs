@@ -111,6 +111,71 @@ test("the SMK-37's markers outweigh a firmware with the FM-1's layout", { skip: 
   assert.ok(!analyse(flash, FM1.flashId, CHIP_KEY).certain);
 });
 
+/** A .fwsc with `flash` as its flash.bin and more entries ({ type, addr, name, data }), as parsePackage reads it. */
+function fwsc(identity, flash, more = []) {
+  const files = [{ type: 0, addr: 0, name: "flash.bin", data: flash }, ...more];
+  const le = (b, at, v, n) => { for (let i = 0; i < n; i++) b[at + i] = (v >>> (8 * i)) & 0xff; };
+  let off = 0x40 + 0x50 * files.length;
+  const list = new Uint8Array(0x50 * files.length);
+  files.forEach((file, i) => {
+    const e = new Uint8Array(0x50);
+    le(e, 0, file.type, 2);
+    le(e, 4, f.crc16(file.data), 2);
+    le(e, 8, off, 4);
+    le(e, 12, file.data.length, 4);
+    le(e, 0x14, file.addr, 4);
+    e.set(new TextEncoder().encode(file.name), 0x40);
+    list.set(f.enc(e, 0xffff), i * 0x50);
+    off += file.data.length;
+  });
+  const head = new Uint8Array(0x40);
+  le(head, 2, f.crc16(list), 2);
+  le(head, 8, files.length, 2);
+  le(head, 0, f.crc16(head.subarray(2)), 2);
+  const image = new Uint8Array(off);
+  image.set(f.enc(head, 0xffff));
+  image.set(list, 0x40);
+  let at = 0x40 + list.length;
+  for (const file of files) { image.set(file.data, at); at += file.data.length; }
+  const raw = [];
+  for (let i = 0; i < 20; i++) {
+    raw.push(...image.subarray(i * 47, (i + 1) * 47));
+    raw.push(i < identity.length ? (identity.charCodeAt(i) + i + 1) & 0xff : 0x7d);
+  }
+  const out = new Uint8Array(raw.length + image.length - 20 * 47);
+  out.set(raw);
+  out.set(image.subarray(20 * 47), raw.length);
+  return out;
+}
+
+test("a package's resources go where they say, only into declared data regions", { skip: !need("fm1-015.fwsc") && "no test data" }, () => {
+  const pkgFlash = f.packageFlash(f.parsePackage(need("fm1-015.fwsc")));
+  const flash = new Uint8Array(f.FLASH_SIZE).fill(0xff);
+  flash.set(pkgFlash);
+  flash.fill(0x55, 0xea000, 0xeb000);
+  const res = (addr, size, name = "res.bin", fill = 7) => ({ type: f.RESOURCE_TYPE, addr, name, data: new Uint8Array(size).fill(fill) });
+  const raw = fwsc("FM-1_015", pkgFlash, [res(0xea000, 0x12000), res(0xeb000, 0x1000, "b.bin"), res(0, 0x1000, "m.bin"),
+    res(0x80000, 0x1000, "f.bin"), res(0xfc000, 0x1000, "u.bin"), res(0xfb000, 0x2000, "x\n")]);
+  const plan = planFirmware(session(flash, FM1), raw);
+  assert.ok(plan.notes.includes("Writes the package's res.bin (0xEA000-0xFBFFF)."), plan.notes.join("\n"));
+  assert.ok(plan.target.subarray(0xea000, 0xfc000).every((b) => b === 7));
+  assert.ok(plan.target.subarray(0xfc000).every((b) => b === 0xff), "nothing else is written");
+  const why = (name) => plan.warnings.find((w) => w.startsWith(`The package's ${name} `)) ?? "";
+  assert.match(why("res.bin"), /replaces what this unit holds at 0xEA000-0xFBFFF/);
+  assert.match(why("b.bin"), /overlaps the package's res.bin/);
+  assert.match(why("m.bin"), /doesn't say where it goes/);
+  assert.match(why("f.bin"), /inside the firmware/);
+  assert.match(why("u.bin"), /not inside one data region/);
+  assert.match(why("x?"), /not inside one data region/);
+  const bad = fwsc("FM-1_015", pkgFlash, [res(0xea000, 0x1000)]);
+  bad[bad.length - 1] ^= 1;
+  assert.throws(() => f.parsePackage(bad), /res.bin CRC/);
+  // an SMK-37 calibration is kept on a unit set to FM-1, and a firmware reaching it refused
+  const marked = flash.slice();
+  marked.set(new TextEncoder().encode("trimdat\0"), 0xc1224);
+  assert.throws(() => planFirmware(session(marked, FM1), fwsc("FM-1_015", marked.subarray(0, 0xc2000))), /factory data/);
+});
+
 test("only firmware with its own updater is kept from the update route", () => {
   for (const id of ["SMK-37_930", "ota-SMK-37_930", "SMK-37_901"]) assert.ok(hasOwnUpdater(id), id);
   for (const id of ["SMK-37 Pro_016", "SMK-37 Pro_900", "SMK-37 Elite_920", "SMK-37+VA_102", "FM-1_918", "ota-SMK-37 Pro_900", null]) assert.ok(!hasOwnUpdater(id), id);

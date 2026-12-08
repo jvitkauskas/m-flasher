@@ -932,49 +932,124 @@ fn firmware_writes_only_the_package() {
     assert_eq!(&p.target[end..], &s.flash[end..], "settings, pairings and calibration are kept");
 }
 
+/// The 016 image with a USR region in its free sectors (0xED000-0xFEFFF), and more.
+fn image_with_usr(more: &[(&'static str, u8, usize, usize)]) -> Vec<u8> {
+    let regions: Vec<_> = [("USR", 0x92, 0xED000, 0x12000)].into_iter().chain(more.iter().copied()).collect();
+    image_016_with(b"FM-1_016\0", 0xBA000, &regions)
+}
+
 #[test]
 fn package_resources_with_an_address_are_written() {
-    // Shrub's layout: its wavetables (res.bin) say 0xEA000, the USR region its app table declares
-    let image = image_016_with(b"FM-1_016\0", 0xBA000, &[("USR", 0x92, 0xEA000, 0x12000)]);
-    let res: Vec<u8> = (0..0x11800).map(|i| (i % 251) as u8).collect();
+    let image = image_with_usr(&[]);
+    let res: Vec<u8> = (0..0x11000).map(|i| (i % 251) as u8).collect();
     let raw = package_with("FM-1_016", &image[..0xA9000],
-                           &[(RESOURCE_TYPE, 0xEA000, "res.bin", &res), (102, 0, "crcs.bin", &[1, 2, 3])]);
-    let mut flash = image.clone();
-    flash[0xEA000..0xFC000].fill(0x55);
-    let mut s = fm1_session(flash.clone(), "resource-written");
+                           &[(RESOURCE_TYPE, 0xED000, "res.bin", &res), (102, 0, "crcs.bin", &[1, 2, 3])]);
+    let mut s = fm1_session(image.clone(), "resource-written");
     let p = s.plan_firmware(&raw).unwrap();
-    assert!(p.warnings.is_empty(), "{:?}", p.warnings);
-    assert_eq!(p.allowed, vec![(BOOT_AREA, 0xA9000), (0xEA000, 0xFC000)]);
-    assert!(p.notes.iter().any(|n| n.contains("res.bin (0xEA000-0xFBFFF)")), "{:?}", p.notes);
+    assert!(p.warnings.is_empty(), "the area is blank: {:?}", p.warnings);
+    assert_eq!(p.allowed, vec![(BOOT_AREA, 0xA9000), (0xED000, 0xFE000)]);
+    assert!(p.notes.iter().any(|n| n == "Writes the package's res.bin (0xED000-0xFDFFF)."), "{:?}", p.notes);
     apply(&mut s, &p).unwrap();
-    assert_eq!(s.dev.mem[0xEA000..0xFB800], res[..]);
-    assert!(s.dev.mem[0xFB800..0xFC000].iter().all(|&b| b == 0xFF), "the rest of its last sector is erased");
-    assert_eq!(s.dev.mem[0xA9000..0xEA000], flash[0xA9000..0xEA000]);
-    assert_eq!(s.dev.mem[0xFC000..], flash[0xFC000..]);
+    assert_eq!(s.dev.mem[0xED000..0xFE000], res[..]);
+    assert_eq!(s.dev.mem[0xA9000..0xED000], image[0xA9000..0xED000]);
+    assert_eq!(s.dev.mem[0xFE000..], image[0xFE000..]);
+}
+
+#[test]
+fn package_resource_over_data_warns() {
+    let image = image_with_usr(&[]);
+    let raw = package_with("FM-1_016", &image[..0xA9000], &[(RESOURCE_TYPE, 0xED000, "res.bin", &[7; 0x3000])]);
+    let mut flash = image.clone();
+    flash[0xEE000..0xEF000].fill(0x55);
+    let p = fm1_session(flash.clone(), "resource-over-data").plan_firmware(&raw).unwrap();
+    assert_eq!(p.warnings.len(), 1, "{:?}", p.warnings);
+    assert!(p.warnings[0].contains("res.bin replaces what this unit holds at 0xED000-0xEFFFF (sounds)"), "{:?}", p.warnings);
+    assert_eq!(p.allowed[1], (0xED000, 0xF0000), "written all the same, as its installer would");
+    // nothing to say when it is already there
+    flash[0xED000..0xF0000].fill(7);
+    assert!(fm1_session(flash, "resource-there").plan_firmware(&raw).unwrap().warnings.is_empty());
+}
+
+#[test]
+fn stock_015_layout_shrub_resource_replaces_the_sounds() {
+    // Shrub's packages carry the stock 015 table; its wavetables go in USR, 0xEA000
+    let mut stock = need!("fm1-stock.bin");
+    stock[0xEA000..0xFC000].fill(0x55); // the test backup's sounds are blank
+    let flash = Package::parse(&need!("fm1-015.fwsc")).unwrap().flash;
+    let raw = package_with("FM-1_015", &flash, &[(RESOURCE_TYPE, 0xEA000, "res.bin", &[3; 0x12000])]);
+    let p = fm1_session(stock, "shrub-on-stock").plan_firmware(&raw).unwrap();
+    assert!(p.allowed.contains(&(0xEA000, 0xFC000)), "{:?}", p.allowed);
+    assert!(p.warnings.iter().any(|w| w.contains("res.bin replaces") && w.contains("sounds")), "{:?}", p.warnings);
 }
 
 #[test]
 fn package_resources_go_only_where_the_firmware_declares() {
-    let image = image_016_with(b"FM-1_016\0", 0xBA000,
-                               &[("USR", 0x92, 0xEA000, 0x6000), ("TAIL", 0x92, 0xF0000, 0x10000)]);
-    let s = fm1_session(image.clone(), "resource-refused");
-    let data = [0xA5; 0x2000];
-    for (at, why) in [(0xEA100, "not on a sector"), (0xA9000, "in no declared region"), (0x10000, "over the firmware"),
-                      (0xEF000, "across two regions"), (0xFE000, "over the unit's key and MAC"),
-                      (0x0, "no address: only its loader knows")] {
-        let raw = package_with("FM-1_016", &image[..0xA9000], &[(RESOURCE_TYPE, at, "res.bin", &data)]);
+    let image = image_with_usr(&[]);
+    // USR, then a region reaching the key and MAC
+    let split = image_016_with(b"FM-1_016\0", 0xBA000, &[("USR", 0x92, 0xED000, 0x6000), ("TAIL", 0x92, 0xF3000, 0xD000)]);
+    let cases = [
+        (&image, 0xA9000, None, 0x1000, "doesn't say where it goes"),
+        (&image, 0xA9000, Some(0xED100), 0x1000, "off a sector boundary"),
+        (&image, 0xA9000, Some(0xED000), 0x800, "not whole sectors"),
+        (&image, 0xA9000, Some(0xED000), 0, "not whole sectors"),
+        (&image, 0xA9000, Some(0x10000), 0x1000, "inside the firmware"),
+        (&image, 0xA9000, Some(0xFFFFF000), 0x1000, "runs past the flash"),
+        (&image, 0xA9000, Some(0xA9000), 0x1000, "not inside one data region"),
+        (&image, 0x50000, Some(0x60000), 0x1000, "not inside one data region"), // the firmware's own (PRCT)
+        (&image, 0xA9000, Some(0xDA000), 0x14000, "not inside one data region"), // SEQ64 into BTIF
+        (&split, 0xA9000, Some(0xF2000), 0x2000, "not inside one data region"),
+        (&split, 0xA9000, Some(0xFE000), 0x2000, "holds this unit's factory data"),
+    ];
+    for (img, end, at, len, why) in cases {
+        let s = fm1_session(img.to_vec(), "resource-refused");
+        let raw = package_with("FM-1_016", &img[..end], &[(RESOURCE_TYPE, at.unwrap_or(0), "res.bin", &vec![0xA5; len])]);
         let p = s.plan_firmware(&raw).unwrap();
-        assert!(p.warnings.iter().any(|w| w.contains("res.bin is not written")), "{why}: {:?}", p.warnings);
-        assert_eq!(p.allowed, vec![(BOOT_AREA, 0xA9000)], "{why}");
-        assert_eq!(p.target[0xA9000..], s.flash[0xA9000..], "{why}");
+        assert!(p.warnings.iter().any(|w| w.starts_with("The package's res.bin is not written") && w.contains(why)),
+                "{why}: {:?}", p.warnings);
+        assert_eq!(p.allowed, vec![(BOOT_AREA, end)], "{why}");
+        assert_eq!(p.target[end..], s.flash[end..], "{why}");
     }
 }
 
 #[test]
-fn damaged_package_resource_is_refused() {
+fn overlapping_package_resources_write_the_first() {
+    let image = image_with_usr(&[]);
+    let raw = package_with("FM-1_016", &image[..0xA9000], &[
+        (RESOURCE_TYPE, 0xED000, "a.bin", &[1; 0x2000]), (RESOURCE_TYPE, 0xEE000, "b.bin", &[2; 0x1000]),
+        (RESOURCE_TYPE, 0xF0000, "c.bin", &[3; 0x1000]),
+    ]);
+    let p = fm1_session(image, "resource-overlap").plan_firmware(&raw).unwrap();
+    assert_eq!(p.warnings, vec!["The package's b.bin is not written: it overlaps the package's a.bin.".to_string()]);
+    assert_eq!(p.allowed, vec![(BOOT_AREA, 0xA9000), (0xED000, 0xEF000), (0xF0000, 0xF1000)]);
+    assert!(p.target[0xED000..0xEF000].iter().all(|&b| b == 1));
+}
+
+#[test]
+fn factory_data_is_kept_whatever_the_model() {
+    // an SMK-37 set to FM-1: its calibration is found and kept all the same
+    let mut image = image_with_usr(&[]);
+    image[0xC1224..0xC122C].copy_from_slice(b"trimdat\0");
+    let mut s = fm1_session(image.clone(), "marked-as-fm1");
+    s.board_override = Some(&FM1);
+    let raw = package_with("FM-1_016", &image[..0xA9000], &[(RESOURCE_TYPE, 0xC0000, "res.bin", &[1; 0x2000])]);
+    let p = s.plan_firmware(&raw).unwrap();
+    assert!(p.warnings.iter().any(|w| w.contains("0xC0000-0xC1FFF holds this unit's factory data")), "{:?}", p.warnings);
+    assert_eq!(p.target[0xC0000..0xC2000], image[0xC0000..0xC2000]);
+    // and a flash image reaching it is refused, as one reaching the key and MAC
+    assert!(matches!(s.plan_firmware(&package("FM-1_016", &image[..0xC2000])), Err(Error::Refused(_))));
+    let s = fm1_session(image_with_usr(&[]), "fm1-key");
+    assert!(matches!(s.plan_firmware(&package("FM-1_016", &image_with_usr(&[]))), Err(Error::Refused(_))));
+    assert!(s.plan_firmware(&package("FM-1_016", &image_with_usr(&[])[..0xFF000])).is_ok());
+}
+
+#[test]
+fn package_resource_names_and_crc() {
     let flash = fm1_016_image();
-    let mut raw = package_with("FM-1_016", &flash[..0xA9000], &[(RESOURCE_TYPE, 0xEA000, "res.bin", &[7; 0x1000])]);
-    assert_eq!(Package::parse(&raw).unwrap().resources.len(), 1);
+    let pkg = |name: &str| Package::parse(&package_with("FM-1_016", &flash[..0xA9000], &[(RESOURCE_TYPE, 0xED000, name, &[7; 0x1000])]));
+    assert_eq!(pkg("res\x1b[31m\n").unwrap().resources[0].name, "res?[31m?", "printable only");
+    assert_eq!(pkg("").unwrap().resources[0].name, "resource");
+    assert_eq!(pkg("flash.bin").unwrap().flash.len(), 0xA9000, "a resource named flash.bin doesn't replace it");
+    let mut raw = package_with("FM-1_016", &flash[..0xA9000], &[(RESOURCE_TYPE, 0xED000, "res.bin", &[7; 0x1000])]);
     *raw.last_mut().unwrap() ^= 1;
     assert!(Package::parse(&raw).is_err_and(|e| e.0.contains("res.bin CRC")));
 }

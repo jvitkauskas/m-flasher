@@ -190,6 +190,10 @@ export function storedBootloader(flash) {
 
 // ---- packages ----
 
+/** UFW entry type of a resource: data a firmware reads in place, which fm1-base's loader (Shrub,
+ * LOOM-8, Polly) writes where the entry's word at 0x14 says, whole sectors; Melodee's has 0 there. */
+export const RESOURCE_TYPE = 101;
+
 /** Parses an M-UPGRADE .fwsc: its identity, and the image that hosts serve to the unit. */
 export function parsePackage(raw) {
   const bad = () => new Error("not a firmware package (.fwsc)");
@@ -215,15 +219,26 @@ export function parsePackage(raw) {
   const list = image.subarray(0x40, 0x40 + 0x50 * count);
   if (crc16(list) !== u16(head, 2)) throw new Error("damaged firmware package (file list CRC)");
   const files = {};
+  const resources = [];
   for (let i = 0; i < count; i++) {
     const e = enc(list.subarray(i * 0x50, (i + 1) * 0x50), 0xffff);
     const off = u32(e, 8);
     const size = u32(e, 12);
     if (off + size > image.length) throw new Error("damaged firmware package (file outside the image)");
-    files[cstr(e.subarray(0x40))] = { type: u16(e, 0), crc: u16(e, 4), data: image.subarray(off, off + size) };
+    const file = { type: u16(e, 0), crc: u16(e, 4), data: image.subarray(off, off + size) };
+    if (file.type === RESOURCE_TYPE) {
+      // shown in plans: printable only
+      const name = cstr(e.subarray(0x40)).replace(/[^\x21-\x7e]/g, "?") || "resource";
+      if (crc16(file.data) !== file.crc) throw new Error(`damaged firmware package (${name} CRC)`);
+      const addr = u32(e, 0x14);
+      resources.push({ name, addr: addr || null, data: file.data });
+    }
+    // another file named flash.bin doesn't take the flash image's place
+    const name = cstr(e.subarray(0x40));
+    if (file.type === 0 || !(name in files)) files[name] = file;
   }
   const at = identity.lastIndexOf("_");
-  return { identity, model: at >= 0 ? identity.slice(0, at) : identity, version: at >= 0 ? identity.slice(at + 1) : "", files, image };
+  return { identity, model: at >= 0 ? identity.slice(0, at) : identity, version: at >= 0 ? identity.slice(at + 1) : "", files, resources, image };
 }
 
 /** The flash image from a parsed package, checked; throws when it has none. */

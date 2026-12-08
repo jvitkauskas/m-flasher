@@ -7,7 +7,8 @@
 //! compared (and rewritten once on a mismatch), and the image is saved as a
 //! backup before the first write of a session.
 
-use crate::boards::{Analysis, BOARDS, Board, BootKind, CHIP_KEY, FLASH_SIZE, flash_tested, flash_text};
+use crate::boards::{Analysis, BOARDS, Board, BootKind, CHIP_KEY, FLASH_SIZE, factory_ranges, flash_tested, flash_text};
+use crate::sectormap::{Region, sector_map};
 use crate::formats::{
     AppStatus, BOOT_AREA, Package, SECTOR, app_files_status, crc32, app_table, bankcb_check, bootloader_identity,
     build_boot_area, build_short_boot_area, check_boot_area, config_cut_short, config_sys_clk, reads_config, stored_bootloader,
@@ -396,30 +397,58 @@ impl<F: Flash> Session<F> {
         }
         // the unit's boot area is kept: a bootloader is changed only from the bootloader action
         let (start, end) = (BOOT_AREA, pkg.flash.len());
+        let factory = factory_ranges(&self.flash, board);
+        if factory.iter().any(|&(a, b)| start < b && a < end) {
+            return refuse(format!("the package's firmware ({}) reaches this unit's factory data",
+                                  ranges_text(&[(start, end)])));
+        }
         let mut target = self.flash.clone();
         target[start..end].copy_from_slice(&pkg.flash[start..end]);
         let mut allowed = vec![(start, end)];
         notes.push(format!("Installs {} ({}).", pkg.identity, ranges_text(&allowed)));
-        // resources that say where they go, as their own loader would write them
-        let declared = regions(&padded);
+        // resources that say where they go, written as their own loader writes them: whole
+        // sectors, inside one of the data regions the firmware declares (not its own area)
+        let declared: Vec<(usize, usize)> = regions(&padded).iter()
+            .map(|&(_, a, l)| (a as usize, a as usize + l as usize)).filter(|&(a, _)| a >= end).collect();
+        let map = sector_map(&self.flash, key, Some(board));
+        let mut written: Vec<(&str, usize, usize)> = vec![];
         for r in &pkg.resources {
-            let Some(at) = r.addr else {
-                warnings.push(format!("The package's {} is not written: it doesn't say where it goes, and only the \
-                                       firmware's own installer knows. If the firmware reports missing data, finish \
-                                       with its installer.", r.name));
-                continue;
+            let len = r.data.len();
+            let to = r.addr.map_or(0, |at| at.saturating_add(len));
+            let why = match r.addr {
+                None => Some("it doesn't say where it goes, and only the firmware's own installer knows. If the \
+                              firmware reports missing data, finish with its installer".to_string()),
+                Some(_) if len == 0 || len % SECTOR != 0 => Some(format!("its size (0x{len:X} bytes) is not whole sectors")),
+                Some(at) if at % SECTOR != 0 || at < end || to > FLASH_SIZE =>
+                    Some(format!("its address 0x{at:05X} is inside the firmware, off a sector boundary, or runs past the flash")),
+                Some(at) if !declared.iter().any(|&(a, b)| a <= at && to <= b) =>
+                    Some(format!("{} is not inside one data region the firmware declares", ranges_text(&[(at, to)]))),
+                Some(at) if factory.iter().any(|&(a, b)| at < b && a < to) =>
+                    Some(format!("{} holds this unit's factory data", ranges_text(&[(at, to)]))),
+                Some(at) => written.iter().find(|&&(_, a, b)| at < b && a < to)
+                    .map(|(other, ..)| format!("it overlaps the package's {other}")),
             };
-            let to = at.saturating_add(r.data.len().next_multiple_of(SECTOR));
-            let inside = declared.iter().any(|(_, a, l)| *a as usize <= at && to <= *a as usize + *l as usize);
-            let clear = !board.factory.iter().any(|&(a, b)| at < b && a < to);
-            if at % SECTOR != 0 || r.data.is_empty() || at < end || to > FLASH_SIZE || !inside || !clear {
-                warnings.push(format!("The package's {} is not written: its address (0x{at:05X}) is not in a region \
-                                       the firmware declares, or overlaps the firmware or this unit's own data.", r.name));
+            if let Some(why) = why {
+                warnings.push(format!("The package's {} is not written: {why}.", r.name));
                 continue;
             }
-            target[at..at + r.data.len()].copy_from_slice(&r.data);
-            target[at + r.data.len()..to].fill(0xFF);
+            let at = r.addr.unwrap_or_default();
+            let now = &self.flash[at..to];
+            if now != &r.data[..] && now.iter().any(|&b| b != 0xFF) {
+                let mut what: Vec<String> = vec![];
+                for region in &map[at / SECTOR..to / SECTOR] {
+                    let name = region.name().to_lowercase();
+                    if *region != Region::Free && !what.contains(&name) {
+                        what.push(name);
+                    }
+                }
+                let what = if what.is_empty() { String::new() } else { format!(" ({})", what.join(", ")) };
+                warnings.push(format!("The package's {} replaces what this unit holds at {}{what}. That comes back only \
+                                       from a backup.", r.name, ranges_text(&[(at, to)])));
+            }
+            target[at..to].copy_from_slice(&r.data);
             allowed.push((at, to));
+            written.push((&r.name, at, to));
             notes.push(format!("Writes the package's {} ({}).", r.name, ranges_text(&[(at, to)])));
         }
         Plan::new(format!("Install firmware {}", pkg.identity), &self.flash, target, allowed, notes, warnings)

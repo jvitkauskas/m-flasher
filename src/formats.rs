@@ -471,9 +471,10 @@ pub struct Package {
 /// Melodee's factory sounds), which its own loader writes in an update.
 pub const RESOURCE_TYPE: u16 = 101;
 
-/// A resource entry. Shrub declares where it goes (the entry's word at 0x14, after
-/// its author: "flashing UFW type 101 resource entries at the address in header
-/// byte 0x14", #78); Melodee's doesn't (0): its loader knows.
+/// A resource entry. fm1-base's loader (Shrub, LOOM-8, Polly) writes it where the
+/// entry's word at 0x14 says ("flashing UFW type 101 resource entries at the
+/// address in header byte 0x14", #78), whole sectors; Melodee's has 0 there: its
+/// loader knows.
 pub struct Resource {
     pub name: String,
     /// Where in flash, if the entry says.
@@ -529,13 +530,20 @@ impl Package {
             }
             let data = image[off..off + size].to_vec();
             if typ == RESOURCE_TYPE {
+                // shown in plans and on the terminal: printable only
+                let name: String = cstr(&e[0x40..]).chars().map(|c| if c.is_ascii_graphic() { c } else { '?' }).collect();
+                let name = if name.is_empty() { "resource".into() } else { name };
                 if crc16(&data) != dcrc {
-                    return err(format!("damaged firmware package ({} CRC)", cstr(&e[0x40..])));
+                    return err(format!("damaged firmware package ({name} CRC)"));
                 }
                 let addr = u32le(&e, 0x14) as usize;
-                resources.push(Resource { name: cstr(&e[0x40..]), addr: (addr != 0).then_some(addr), data: data.clone() });
+                resources.push(Resource { name, addr: (addr != 0).then_some(addr), data: data.clone() });
             }
-            files.insert(cstr(&e[0x40..]), (typ, dcrc, data));
+            // another file named flash.bin doesn't take the flash image's place
+            let name = cstr(&e[0x40..]);
+            if typ == 0 || !files.contains_key(&name) {
+                files.insert(name, (typ, dcrc, data));
+            }
         }
         let flash = match files.get("flash.bin") {
             Some((0, dcrc, data)) => {
