@@ -1001,7 +1001,7 @@ fn shrub_on_a_stock_smk37_replaces_presets_and_sounds() {
     // Shrub's SMK-37 build: VM up to the calibration, BTIF 0xE9000, USR 0xEA000-0xFBFFF
     let stock = need!("smk37-stock.bin");
     let image = image_016_with(b"SMK-37 Pro_016\0", 0x9D000, &[("USR", 0x92, 0xEA000, 0x12000)]);
-    let raw = package_with("SMK-37 Pro_016", &image[..0x9D000], &[(RESOURCE_TYPE, 0xEA000, "res.bin", &[3; 0x12000])]);
+    let raw = package_with("SMK-37 Pro_016", &image[..0xA9000], &[(RESOURCE_TYPE, 0xEA000, "res.bin", &[3; 0x12000])]);
     let p = session(stock.clone()).plan_firmware(&raw).unwrap();
     assert!(p.allowed.contains(&(0xEA000, 0xFC000)), "{:?}", p.allowed);
     let w = p.warnings.iter().find(|w| w.contains("res.bin replaces")).unwrap();
@@ -1025,7 +1025,6 @@ fn package_resources_go_only_where_the_firmware_declares() {
         (&image, 0xA9000, Some(0x10000), 0x1000, "inside the firmware"),
         (&image, 0xA9000, Some(0xFFFFF000), 0x1000, "runs past the flash"),
         (&image, 0xA9000, Some(0xA9000), 0x1000, "not inside one data region"),
-        (&image, 0x50000, Some(0x60000), 0x1000, "not inside one data region"), // the firmware's own (PRCT)
         (&image, 0xA9000, Some(0xDA000), 0x14000, "not inside one data region"), // SEQ64 into BTIF
         (&split, 0xA9000, Some(0xF2000), 0x2000, "not inside one data region"),
         (&split, 0xA9000, Some(0xFE000), 0x2000, "holds this unit's factory data"),
@@ -1039,6 +1038,20 @@ fn package_resources_go_only_where_the_firmware_declares() {
         assert_eq!(p.allowed, vec![(BOOT_AREA, end)], "{why}");
         assert_eq!(p.target[end..], s.flash[end..], "{why}");
     }
+}
+
+#[test]
+fn a_firmware_reaching_past_its_image_is_refused() {
+    // PRCT, the firmware's own area, to 0xA8FFF: a flash image ending before it leaves the
+    // rest to what the unit holds, and a resource could land there
+    let image = image_with_usr(&[]);
+    let s = fm1_session(image.clone(), "firmware-past-image");
+    let raw = package_with("FM-1_016", &image[..0x50000], &[(RESOURCE_TYPE, 0x60000, "res.bin", &[1; 0x1000])]);
+    match s.plan_firmware(&raw) {
+        Err(Error::Refused(m)) => assert!(m.contains("reaches past its flash image (to 0xA8FFF, the image ends at 0x4FFFF)"), "{m}"),
+        _ => panic!("not refused"),
+    }
+    assert!(s.plan_firmware(&package("FM-1_016", &image[..0xA9000])).is_ok());
 }
 
 #[test]

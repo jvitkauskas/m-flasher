@@ -374,6 +374,16 @@ impl<F: Flash> Session<F> {
             return refuse(format!("the package's firmware does not decrypt with this unit's chip key (0x{key:04X}): \
                                    writing it would not start"));
         }
+        // the firmware is all in the package's image: past it, only data (resources) is written
+        let firmware_end = app_table(&padded, key).iter().filter_map(|e| match e.attr {
+            0x82 => Some(BOOT_AREA.saturating_add(e.addr as usize).saturating_add(e.len as usize)),
+            _ if e.name == "PRCT" => Some((e.addr as usize).saturating_add(e.len as usize)),
+            _ => None,
+        }).max().unwrap_or(0);
+        if firmware_end > pkg.flash.len() {
+            return refuse(format!("the package's firmware reaches past its flash image (to 0x{:05X}, the image ends at \
+                                   0x{:05X})", firmware_end - 1, pkg.flash.len() - 1));
+        }
         let (mut notes, mut warnings) = (vec![], vec![]);
         if let Some(m) = &self.analysis.model_name {
             if m != "SMK-37+VA" && m != pkg.model() {

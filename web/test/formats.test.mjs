@@ -200,6 +200,23 @@ test("a package's resources go where they say, only into declared data regions",
   assert.throws(() => planFirmware(session(marked, FM1), fwsc("FM-1_015", marked.subarray(0, 0xc2000))), /factory data/);
 });
 
+test("a firmware reaching past its flash image is refused", { skip: !need("fm1-015.fwsc") && "no test data" }, () => {
+  // the 015 package with its firmware area (PRCT) one sector longer than its image
+  const pkgFlash = f.packageFlash(f.parsePackage(need("fm1-015.fwsc"))).slice();
+  const i = f.appTable(pkgFlash, CHIP_KEY).findIndex((e) => e.name === "PRCT");
+  const at = f.BOOT_AREA + i * 32;
+  const e = f.enc(pkgFlash.subarray(at, at + 32), CHIP_KEY ^ (i * 8));
+  const len = e[8] | (e[9] << 8) | (e[10] << 16) | (e[11] << 24);
+  for (let b = 0; b < 4; b++) e[8 + b] = ((len + f.SECTOR) >>> (8 * b)) & 0xff;
+  const crc = f.crc16(e.subarray(2));
+  e[0] = crc & 0xff;
+  e[1] = crc >> 8;
+  pkgFlash.set(f.enc(e, CHIP_KEY ^ (i * 8)), at);
+  assert.equal(f.appTable(pkgFlash, CHIP_KEY)[i].len, len + f.SECTOR);
+  const flash = new Uint8Array(f.FLASH_SIZE).fill(0xff);
+  assert.throws(() => planFirmware(session(flash, FM1), fwsc("FM-1_015", pkgFlash)), /reaches past its flash image \(to 0x93FFF, the image ends at 0x92FFF\)/);
+});
+
 test("on the SMK-37, nothing reaches what MIDI mode can't write", { skip: !need("smk37-016.fwsc") && "no test data" }, () => {
   const pkgFlash = f.packageFlash(f.parsePackage(need("smk37-016.fwsc")));
   const flash = new Uint8Array(f.FLASH_SIZE).fill(0xff);

@@ -235,6 +235,9 @@ export function planFirmware(session, raw) {
   const padded = new Uint8Array(FLASH_SIZE).fill(0xff);
   padded.set(pkgFlash);
   if (appFilesStatus(padded, key) !== AppStatus.OK) throw refuse(`the package's firmware does not decrypt with this unit's chip key (${hex(key, 4)}): writing it would not start`);
+  // the firmware is all in the package's image: past it, only data (resources) is written (as src/ops.rs)
+  const firmwareEnd = Math.max(0, ...appTable(padded, key).map((e) => (e.attr === 0x82 ? BOOT_AREA + e.addr + e.len : e.name === "PRCT" ? e.addr + e.len : 0)));
+  if (firmwareEnd > pkgFlash.length) throw refuse(`the package's firmware reaches past its flash image (to ${hex(firmwareEnd - 1, 5)}, the image ends at ${hex(pkgFlash.length - 1, 5)})`);
   const notes = [];
   const warnings = [];
   if (analysis.modelName && analysis.modelName !== "SMK-37+VA" && analysis.modelName !== pkg.model) {

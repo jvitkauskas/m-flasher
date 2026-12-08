@@ -50,10 +50,11 @@ backup can repair.
 **What it cannot fix for you**
 
 - An install writes only what the package holds, as the firmwares' own
-  installers do, and erases nothing else. A package's resource is written
-  where it says only inside a data region its firmware declares, never over
-  the firmware, the boot area or factory data; the plan warns when it replaces
-  what the unit holds there.
+  installers do, and erases nothing else. A package whose firmware reaches
+  past its flash image is refused. A package's resource is written where it
+  says only inside a data region its firmware declares, never over the
+  firmware, the boot area, factory data or another resource; the plan warns
+  when it replaces what the unit holds there.
 - Firmwares keep their settings and data in different places. When the
   installed firmware's layout differs from the package's (Baud Girl, for
   example, keeps its settings inside the stock presets area), the app warns

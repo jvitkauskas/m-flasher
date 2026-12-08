@@ -125,7 +125,8 @@ Some custom firmwares' packages also carry a resource, data the firmware reads i
 place (Shrub's wavetables, LOOM-8's and Polly's sounds and styles). One that
 names its flash address is written there, as the firmware's own installer does,
 when it is whole sectors inside one of the data regions the package's firmware
-declares. The plan lists it, and warns when it replaces data on the unit (stock
+declares, and doesn't overlap a resource of the package written before it (one
+that does is skipped, with a warning). The plan lists it, and warns when it replaces data on the unit (stock
 firmware's synth sounds, for Shrub): that comes back only from a backup. Factory
 data (the key and MAC, the SMK-37's calibration) is never written. A resource
 that doesn't name its address (Melodee's) is left to the firmware's own
