@@ -1012,8 +1012,10 @@ impl eframe::App for App {
         // the whole log to the clipboard, to paste into an issue (#79)
         let copied = now - self.log_copied < LOG_COPIED;
         let (copy_text, copy_label) = if copied { ("COPIED", "Operation log copied") } else { ("COPY", "Copy operation log") };
-        p.text(836.0, 884.0, Align2::RIGHT_CENTER, copy_text, "tech", 12.0, if copied { MINT } else { hex(0xa9d8e6) }, 1.5);
-        if button("copylog", copy_label, board.r(784.0, 874.0, 56.0, 20.0), !modal).clicked() {
+        let copy_ink = if copied { MINT } else if st.log.is_empty() { DIM } else { hex(0xa9d8e6) };
+        p.text(836.0, 884.0, Align2::RIGHT_CENTER, copy_text, "tech", 12.0, copy_ink, 1.5);
+        // nothing to copy after CLEAR: the clipboard is left alone
+        if button("copylog", copy_label, board.r(784.0, 874.0, 56.0, 20.0), !modal && !st.log.is_empty()).clicked() {
             ctx.copy_text(st.log.join("\n"));
             self.log_copied = now;
         }
