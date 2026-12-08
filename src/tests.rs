@@ -400,11 +400,39 @@ fn the_newer_fm1_flash_chip_identifies_the_model() {
     assert!(!Analysis::new(&fm1_016_image(), Some(0xEF4014), CHIP_KEY).certain);
 }
 
+/// An SMK-37 as in #73: an SMK-37 Elite with m-bootloader, its calibration and
+/// the copy of it, on the FM-1's newer flash chip.
 #[test]
-fn the_fm1s_two_flash_chips_are_told_apart() {
+fn the_newer_flash_chip_on_an_smk37_leaves_it_certain() {
+    let (boot, _) = bundled_bootloader(&SMK37).unwrap();
+    let mut flash = with_boot_area(vec![0xFF; FLASH_SIZE], boot);
+    flash[0xC1224..0xC122C].copy_from_slice(b"trimdat\0");
+    flash[0xFF000..0xFF008].copy_from_slice(b"TRIMCOPY");
+    for id in [SMK37.flash_id, 0xB36014] {
+        let a = Analysis::new(&flash, Some(id), CHIP_KEY);
+        assert_eq!(a.board, Some(&SMK37), "0x{id:06X}");
+        assert!(a.certain, "0x{id:06X}: {:?}", a.evidence);
+    }
+    let a = Analysis::new(&flash, Some(0xB36014), CHIP_KEY);
+    let chip: Vec<_> = a.evidence.iter().filter(|e| e.2.starts_with("flash chip")).collect();
+    assert_eq!(chip.len(), 1, "shown once: {:?}", a.evidence);
+    assert_eq!((chip[0].0, chip[0].2.as_str()), (&SMK37, "flash chip 0xB36014 (new)"));
+    assert!(!Analysis::new(&flash, Some(FM1.flash_id), CHIP_KEY).certain, "the FM-1's older chip is against it");
+}
+
+#[test]
+fn a_flash_chip_of_both_models_alone_says_neither() {
+    let blank = vec![0xFF; FLASH_SIZE];
+    assert_eq!(Analysis::new(&blank, Some(0xB36014), CHIP_KEY).board, None);
+    let a = Analysis::new(&blank, Some(FM1.flash_id), CHIP_KEY);
+    assert_eq!((a.board, a.certain), (Some(&FM1), false), "a chip of one model only points to it");
+}
+
+#[test]
+fn the_old_and_new_flash_chips_are_told_apart() {
     assert_eq!(flash_text(0x856014), "0x856014 (old)");
     assert_eq!(flash_text(0xB36014), "0xB36014 (new)");
-    assert_eq!(flash_text(0xEB6014), "0xEB6014", "the SMK-37 has one");
+    assert_eq!(flash_text(0xEB6014), "0xEB6014 (old)", "the SMK-37's first");
     assert_eq!(flash_text(0xEF4014), "0xEF4014");
     let a = Analysis::new(&fm1_016_image(), Some(0xB36014), CHIP_KEY);
     assert!(a.evidence.iter().any(|e| e.2 == "flash chip 0xB36014 (new)"), "{:?}", a.evidence);
@@ -648,7 +676,7 @@ fn the_stock_bootloader_comes_with_the_packages_whole_boot_area() {
 fn the_flash_chip_is_logged_before_the_read() {
     let mut log = vec![];
     Session::open(FakeFlash::new(fm1_016_image()), std::env::temp_dir(), &mut |m| log.push(m), &mut |_, _| {}).ok().unwrap();
-    let chip = log.iter().position(|l| l == "Flash chip 0xEB6014").expect("logged");
+    let chip = log.iter().position(|l| l == "Flash chip 0xEB6014 (old)").expect("logged");
     assert!(chip < log.iter().position(|l| l == "Reading the flash").unwrap(), "{log:?}");
 }
 
@@ -677,11 +705,13 @@ fn analysis_identifies_the_known_images() {
     let a = Analysis::new(&need!("smk37-stock.bin"), Some(0xEB6014), 0x980F);
     assert_eq!(a.board.unwrap().key, "smk37");
     assert!(a.certain);
+    assert!(Analysis::new(&need!("smk37-stock.bin"), Some(0xB36014), 0x980F).certain, "the newer chip too (#73)");
     assert_eq!(a.bootloader_text, "stock (M-VAVE)");
     assert_eq!(a.firmware_text, "SMK-37 Pro 016 (stock)");
     let a = Analysis::new(&need!("fm1-stock.bin"), Some(0x856014), 0x980F);
     assert_eq!(a.board.unwrap().key, "fm1");
     assert!(a.certain);
+    assert!(Analysis::new(&need!("fm1-stock.bin"), Some(0xB36014), 0x980F).certain, "the newer chip too");
     assert_eq!(a.firmware_text, "FM-1 015 (stock)");
     let a = Analysis::new(&need!("smk37-snoop37.bin"), None, 0x980F);
     assert_eq!(a.firmware_text, "SLOOP 2.6 (Snoop37)");
