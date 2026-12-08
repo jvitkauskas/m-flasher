@@ -1,5 +1,5 @@
 {
-  "bootloaderVersion": "2.4-395e6cc",
+  "bootloaderVersion": "3.1-f71b87f",
   "stage": {
     "fm1": "stage-fm1.fwsc",
     "smk37-pro": "stage-smk37-pro.fwsc",
