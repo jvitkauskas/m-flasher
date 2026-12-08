@@ -1320,8 +1320,9 @@ impl App {
                     (String::new(), INK),
                     ("Unofficial: not affiliated with M-VAVE or JieLi.".into(), DIM),
                     (String::new(), INK),
-                    ("M-Flasher is free. It isn't signed yet, which is why Windows and macOS ask before it first \
-                      starts; signing costs money every year, and donations would pay for it.".into(), INK),
+                    ("M-Flasher is free. The macOS app is signed and notarized through Apple's developer program, \
+                      which costs money every year: donations pay for it first. The Windows app isn't signed yet, \
+                      which is why Windows asks before it first starts.".into(), INK),
                 ], vec![("GITHUB SPONSORS", 7), ("KO-FI", 8), ("CLOSE", 0)]),
                 Dialog::Model => {
                     let mut b = vec![
