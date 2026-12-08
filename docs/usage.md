@@ -121,16 +121,18 @@ image and what the package says goes elsewhere in flash, nothing else:
 outside of that, settings, Bluetooth pairings, presets and sequences stay as
 they are, as with M-VAVE's updater and the custom firmwares' own installers.
 
-Some custom firmwares' packages also carry a resource, data the firmware reads in
-place (Shrub's wavetables, LOOM-8's and Polly's sounds and styles). One that
+Some custom firmwares' packages also carry a resource, data the firmware reads
+in place (Shrub's wavetables, LOOM-8's and Polly's sounds and styles). One that
 names its flash address is written there, as the firmware's own installer does,
 when it is whole sectors inside one of the data regions the package's firmware
-declares, and doesn't overlap a resource of the package written before it (one
-that does is skipped, with a warning). The plan lists it, and warns when it replaces data on the unit (stock
+declares that start at or after the end of its flash image, and doesn't overlap
+a resource of the package written before it (one that does is skipped, with a
+warning). The plan lists it, and warns when it replaces data on the unit (stock
 firmware's synth sounds, for Shrub): that comes back only from a backup. Factory
 data (the key and MAC, the SMK-37's calibration) is never written. A resource
 that doesn't name its address (Melodee's) is left to the firmware's own
 installer, and the plan says so.
+
 Custom firmwares keep data in places of their own, some of it inside what stock
 firmware declares as its settings area, so there is no erasing that would be
 right for all of them. When switching between 015 and 016, or between firmwares

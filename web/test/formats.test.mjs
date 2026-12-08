@@ -162,7 +162,7 @@ test("a package's resources go where they say, only into declared data regions",
   assert.ok(plan.target.subarray(0xea000, 0xfc000).every((b) => b === 7));
   assert.ok(plan.target.subarray(0xfc000).every((b) => b === 0xff), "nothing else is written");
   const why = (name) => plan.warnings.find((w) => w.startsWith(`The package's ${name} `)) ?? "";
-  assert.match(why("res.bin"), /replaces what this unit holds at 0xEA000-0xEAFFF\./);
+  assert.match(why("res.bin"), /replaces what this unit holds at 0xEA000-0xEAFFF \(sounds\)\./);
   assert.match(why("b.bin"), /overlaps the package's res.bin/);
   assert.match(why("m.bin"), /doesn't say where it goes/);
   assert.match(why("f.bin"), /inside the firmware/);
@@ -182,7 +182,7 @@ test("a package's resources go where they say, only into declared data regions",
   const there = flash.slice();
   there.fill(7, 0xea000, 0xeb000);
   there.fill(0x55, 0xeb000, 0xec000);
-  assert.match(one(res(0xea000, 0x2000), there)[0], /holds at 0xEB000-0xEBFFF\./);
+  assert.match(one(res(0xea000, 0x2000), there)[0], /holds at 0xEB000-0xEBFFF \(sounds\)\./);
   there.fill(7, 0xea000, 0xec000);
   const [quiet, plan2] = one(res(0xea000, 0x2000), there);
   assert.equal(quiet, "");
@@ -224,6 +224,10 @@ test("on the SMK-37, nothing reaches what MIDI mode can't write", { skip: !need(
   // BTIF (0xC0000), which stock 016 declares, is kept over MIDI
   const plan = planFirmware(session(flash, SMK37), fwsc("SMK-37 Pro_016", pkgFlash, [{ type: f.RESOURCE_TYPE, addr: 0xc0000, name: "res.bin", data: new Uint8Array(0x1000) }]));
   assert.ok(plan.warnings.some((w) => /res.bin is not written: 0xC0000-0xC0FFF can't be written over MIDI/.test(w)), plan.warnings.join("\n"));
+  // what it replaces is named from the installed firmware's layout: here the stock presets
+  flash.fill(0x55, 0xc2000, 0xc3000);
+  const presets = planFirmware(session(flash, SMK37), fwsc("SMK-37 Pro_016", pkgFlash, [{ type: f.RESOURCE_TYPE, addr: 0xc2000, name: "res.bin", data: new Uint8Array(0x2000) }]));
+  assert.ok(presets.warnings.some((w) => w.includes("replaces what this unit holds at 0xC2000-0xC2FFF (presets).")), presets.warnings.join("\n"));
   // a firmware image reaching it is refused, not cut short
   const long = new Uint8Array(0xc1000).fill(0xff);
   long.set(pkgFlash);

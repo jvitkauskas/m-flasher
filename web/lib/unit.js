@@ -185,6 +185,40 @@ export function describePlan(plan) {
   return lines.concat(plan.notes).join("\n");
 }
 
+// What the installed firmware keeps in each sector, as src/sectormap.rs: for naming what a write replaces.
+const REGION_OF = { VM: "settings", BTIF: "pairings", USRTRIM: "calibration", USRFLASH: "presets", SEQ64: "sequences", USR: "sounds" };
+const STOCK_REGIONS = {
+  smk37: [["firmware", 0x04000, 0x9d000], ["settings", 0x9d000, 0xc0000], ["pairings", 0xc0000, 0xc1000],
+    ["calibration", 0xc1000, 0xc2000], ["presets", 0xc2000, 0xeb000], ["sounds", 0xf4000, 0xfe000]],
+  fm1: [["firmware", 0x04000, 0x93000], ["settings", 0x93000, 0xe9000], ["pairings", 0xe9000, 0xea000], ["sounds", 0xea000, 0xfc000]],
+};
+
+/** Per sector, the region's name ("settings", "sounds", ...), or null where nothing is declared. */
+export function sectorRegions(flash, key, board) {
+  const n = flash.length / SECTOR;
+  const out = new Array(n).fill(null);
+  const mark = (r, start, end) => {
+    for (let s = Math.floor(start / SECTOR); s < Math.min(Math.ceil(end / SECTOR), n); s++) out[s] = r;
+  };
+  const table = appTable(flash, key);
+  const files = table.filter((e) => e.attr === 0x82);
+  if (files.length) {
+    let end = BOOT_AREA + Math.max(...files.map((e) => e.addr + e.len));
+    // PRCT: the code area the firmware protects
+    for (const e of table) if (e.name === "PRCT" && e.addr === 0 && e.len <= flash.length) end = Math.max(end, e.len);
+    mark("firmware", BOOT_AREA, end);
+    for (const e of table) {
+      if ((e.attr === 0x12 || e.attr === 0x92) && REGION_OF[e.name] && e.len > 0 && e.addr + e.len <= flash.length) mark(REGION_OF[e.name], e.addr, e.addr + e.len);
+    }
+  } else if (board) {
+    for (const [r, a, b] of STOCK_REGIONS[board.key] ?? []) mark(r, a, b);
+  }
+  if (board?.key === SMK37.key) mark("calibration", 0xc1000, 0xc2000); // factory data, whatever the firmware declares
+  mark("boot", 0, BOOT_AREA);
+  mark("mac", KEY_MAC[0], KEY_MAC[1]);
+  return out;
+}
+
 /** The ranges with this unit's factory data: its board's, and an SMK-37 calibration wherever it
  * is found, so that a unit set to the wrong model keeps it too (as src/boards.rs). */
 export function factoryRanges(flash, board) {
@@ -257,6 +291,7 @@ export function planFirmware(session, raw) {
   notes.push(`Installs ${pkg.identity} (${rangesText([[BOOT_AREA, end]])}). The bootloader stays as it is.`);
   // resources that say where they go, as their own loader writes them (as src/ops.rs)
   const declared = appTable(padded, key).filter((e) => (e.attr === 0x12 || e.attr === 0x92) && e.addr >= end).map((e) => [e.addr, e.addr + e.len]);
+  const map = sectorRegions(flash, key, board);
   const written = [];
   for (const r of pkg.resources) {
     const len = r.data.length;
@@ -287,14 +322,17 @@ export function planFirmware(session, raw) {
     }
     // the sectors whose data it replaces
     const replaced = [];
+    const what = [];
     for (let s = at; s < to; s += SECTOR) {
       const now = flash.subarray(s, s + SECTOR);
       if (equal(now, r.data.subarray(s - at, s - at + SECTOR)) || now.every((b) => b === 0xff)) continue;
       const last = replaced[replaced.length - 1];
       if (last && last[1] === s) last[1] = s + SECTOR;
       else replaced.push([s, s + SECTOR]);
+      const name = map[s / SECTOR];
+      if (name && !what.includes(name)) what.push(name);
     }
-    if (replaced.length) warnings.push(`The package's ${r.name} replaces what this unit holds at ${rangesText(replaced)}. That comes back only from a backup.`);
+    if (replaced.length) warnings.push(`The package's ${r.name} replaces what this unit holds at ${rangesText(replaced)}${what.length ? ` (${what.join(", ")})` : ""}. That comes back only from a backup.`);
     target.set(r.data, at);
     notes.push(`Writes the package's ${r.name} (${rangesText([[at, to]])}).`);
   }
