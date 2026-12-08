@@ -213,9 +213,14 @@ fn package(identity: &str, flash: &[u8]) -> Vec<u8> {
 /// The same, with more entries after flash.bin: (type, word at 0x14, name, data).
 fn package_with(identity: &str, flash: &[u8], more: &[(u16, u32, &str, &[u8])]) -> Vec<u8> {
     let files: Vec<(u16, u32, &str, &[u8])> = [(0, 0, "flash.bin", flash)].into_iter().chain(more.iter().copied()).collect();
+    package_files(identity, &files)
+}
+
+/// A .fwsc with just these entries, in this order.
+fn package_files(identity: &str, files: &[(u16, u32, &str, &[u8])]) -> Vec<u8> {
     let mut off = 0x40 + 0x50 * files.len();
     let mut list = vec![];
-    for &(typ, word, name, data) in &files {
+    for &(typ, word, name, data) in files {
         let mut entry = [0u8; 0x50];
         entry[0..2].copy_from_slice(&typ.to_le_bytes());
         entry[4..6].copy_from_slice(&crc16(data).to_le_bytes());
@@ -233,7 +238,7 @@ fn package_with(identity: &str, flash: &[u8], more: &[(u16, u32, &str, &[u8])]) 
     head[..2].copy_from_slice(&crc.to_le_bytes());
     let mut image = enc(&head, 0xFFFF);
     image.extend_from_slice(&list);
-    for &(_, _, _, data) in &files {
+    for &(_, _, _, data) in files {
         image.extend_from_slice(data);
     }
     let mut raw = vec![];
@@ -963,11 +968,20 @@ fn package_resource_over_data_warns() {
     flash[0xEE000..0xEF000].fill(0x55);
     let p = fm1_session(flash.clone(), "resource-over-data").plan_firmware(&raw).unwrap();
     assert_eq!(p.warnings.len(), 1, "{:?}", p.warnings);
-    assert!(p.warnings[0].contains("res.bin replaces what this unit holds at 0xED000-0xEFFFF (sounds)"), "{:?}", p.warnings);
+    assert!(p.warnings[0].contains("res.bin replaces what this unit holds at 0xEE000-0xEEFFF (sounds)"), "{:?}", p.warnings);
     assert_eq!(p.allowed[1], (0xED000, 0xF0000), "written all the same, as its installer would");
-    // nothing to say when it is already there
+    // only what changes is named: a sector already holding the resource isn't
+    flash[0xED000..0xEE000].fill(0x55);
+    flash[0xEE000..0xEF000].fill(7);
+    flash[0xEF000..0xF0000].fill(0x55);
+    let p = fm1_session(flash.clone(), "resource-partly-there").plan_firmware(&raw).unwrap();
+    assert!(p.warnings[0].contains("at 0xED000-0xEDFFF, 0xEF000-0xEFFFF (sounds)"), "{:?}", p.warnings);
+    // nothing to say, or write, when it is all there
     flash[0xED000..0xF0000].fill(7);
-    assert!(fm1_session(flash, "resource-there").plan_firmware(&raw).unwrap().warnings.is_empty());
+    let p = fm1_session(flash, "resource-there").plan_firmware(&raw).unwrap();
+    assert!(p.warnings.is_empty(), "{:?}", p.warnings);
+    assert!(p.notes.iter().any(|n| n == "The package's res.bin is already in place (0xED000-0xEFFFF)."), "{:?}", p.notes);
+    assert_eq!(p.allowed, vec![(BOOT_AREA, 0xA9000)]);
 }
 
 #[test]
@@ -983,13 +997,29 @@ fn stock_015_layout_shrub_resource_replaces_the_sounds() {
 }
 
 #[test]
+fn shrub_on_a_stock_smk37_replaces_presets_and_sounds() {
+    // Shrub's SMK-37 build: VM up to the calibration, BTIF 0xE9000, USR 0xEA000-0xFBFFF
+    let stock = need!("smk37-stock.bin");
+    let image = image_016_with(b"SMK-37 Pro_016\0", 0x9D000, &[("USR", 0x92, 0xEA000, 0x12000)]);
+    let raw = package_with("SMK-37 Pro_016", &image[..0x9D000], &[(RESOURCE_TYPE, 0xEA000, "res.bin", &[3; 0x12000])]);
+    let p = session(stock.clone()).plan_firmware(&raw).unwrap();
+    assert!(p.allowed.contains(&(0xEA000, 0xFC000)), "{:?}", p.allowed);
+    let w = p.warnings.iter().find(|w| w.contains("res.bin replaces")).unwrap();
+    assert!(w.contains("(presets, sounds)"), "{w}");
+    assert_eq!(p.target[0xC1000..0xC2000], stock[0xC1000..0xC2000], "the calibration stays");
+    assert_eq!(p.target[0xFC000..], stock[0xFC000..]);
+}
+
+#[test]
 fn package_resources_go_only_where_the_firmware_declares() {
     let image = image_with_usr(&[]);
     // USR, then a region reaching the key and MAC
     let split = image_016_with(b"FM-1_016\0", 0xBA000, &[("USR", 0x92, 0xED000, 0x6000), ("TAIL", 0x92, 0xF3000, 0xD000)]);
     let cases = [
         (&image, 0xA9000, None, 0x1000, "doesn't say where it goes"),
-        (&image, 0xA9000, Some(0xED100), 0x1000, "off a sector boundary"),
+        (&image, 0xA9000, Some(0xED100), 0x1000, "not on a sector boundary"),
+        (&image, 0xA9000, Some(0x1000), 0x1000, "in the boot area"),
+        (&image, 0xA9000, Some(0xFE000), 0x3000, "runs past the flash"),
         (&image, 0xA9000, Some(0xED000), 0x800, "not whole sectors"),
         (&image, 0xA9000, Some(0xED000), 0, "not whole sectors"),
         (&image, 0xA9000, Some(0x10000), 0x1000, "inside the firmware"),
@@ -1049,6 +1079,8 @@ fn package_resource_names_and_crc() {
     assert_eq!(pkg("res\x1b[31m\n").unwrap().resources[0].name, "res?[31m?", "printable only");
     assert_eq!(pkg("").unwrap().resources[0].name, "resource");
     assert_eq!(pkg("flash.bin").unwrap().flash.len(), 0xA9000, "a resource named flash.bin doesn't replace it");
+    let first = package_files("FM-1_016", &[(RESOURCE_TYPE, 0xED000, "flash.bin", &[7; 0x1000]), (0, 0, "flash.bin", &flash[..0xA9000])]);
+    assert_eq!(Package::parse(&first).unwrap().flash.len(), 0xA9000, "nor one before it");
     let mut raw = package_with("FM-1_016", &flash[..0xA9000], &[(RESOURCE_TYPE, 0xED000, "res.bin", &[7; 0x1000])]);
     *raw.last_mut().unwrap() ^= 1;
     assert!(Package::parse(&raw).is_err_and(|e| e.0.contains("res.bin CRC")));

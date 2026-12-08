@@ -111,9 +111,10 @@ test("the SMK-37's markers outweigh a firmware with the FM-1's layout", { skip: 
   assert.ok(!analyse(flash, FM1.flashId, CHIP_KEY).certain);
 });
 
-/** A .fwsc with `flash` as its flash.bin and more entries ({ type, addr, name, data }), as parsePackage reads it. */
-function fwsc(identity, flash, more = []) {
-  const files = [{ type: 0, addr: 0, name: "flash.bin", data: flash }, ...more];
+/** A .fwsc with `flash` as its flash.bin and more entries ({ type, addr, name, data }) after it (and `before` it),
+ * as parsePackage reads it. */
+function fwsc(identity, flash, more = [], before = []) {
+  const files = [...before, { type: 0, addr: 0, name: "flash.bin", data: flash }, ...more];
   const le = (b, at, v, n) => { for (let i = 0; i < n; i++) b[at + i] = (v >>> (8 * i)) & 0xff; };
   let off = 0x40 + 0x50 * files.length;
   const list = new Uint8Array(0x50 * files.length);
@@ -161,19 +162,55 @@ test("a package's resources go where they say, only into declared data regions",
   assert.ok(plan.target.subarray(0xea000, 0xfc000).every((b) => b === 7));
   assert.ok(plan.target.subarray(0xfc000).every((b) => b === 0xff), "nothing else is written");
   const why = (name) => plan.warnings.find((w) => w.startsWith(`The package's ${name} `)) ?? "";
-  assert.match(why("res.bin"), /replaces what this unit holds at 0xEA000-0xFBFFF/);
+  assert.match(why("res.bin"), /replaces what this unit holds at 0xEA000-0xEAFFF\./);
   assert.match(why("b.bin"), /overlaps the package's res.bin/);
   assert.match(why("m.bin"), /doesn't say where it goes/);
   assert.match(why("f.bin"), /inside the firmware/);
   assert.match(why("u.bin"), /not inside one data region/);
   assert.match(why("x?"), /not inside one data region/);
+  const one = (r, unit = flash) => {
+    const plan = planFirmware(session(unit, FM1), fwsc("FM-1_015", pkgFlash, [r]));
+    return [plan.warnings.join("\n"), plan];
+  };
+  assert.match(one(res(0xea000, 0x800))[0], /not whole sectors/);
+  assert.match(one(res(0xea000, 0))[0], /not whole sectors/);
+  assert.match(one(res(0xea100, 0x1000))[0], /not on a sector boundary/);
+  assert.match(one(res(0x1000, 0x1000))[0], /in the boot area/);
+  assert.match(one(res(0xfff000, 0x1000))[0], /runs past the flash/);
+  assert.match(one(res(0xfffff000, 0x2000))[0], /runs past the flash/);
+  // only the sectors that change are named; nothing is written when it is all there
+  const there = flash.slice();
+  there.fill(7, 0xea000, 0xeb000);
+  there.fill(0x55, 0xeb000, 0xec000);
+  assert.match(one(res(0xea000, 0x2000), there)[0], /holds at 0xEB000-0xEBFFF\./);
+  there.fill(7, 0xea000, 0xec000);
+  const [quiet, plan2] = one(res(0xea000, 0x2000), there);
+  assert.equal(quiet, "");
+  assert.ok(plan2.notes.includes("The package's res.bin is already in place (0xEA000-0xEBFFF)."), plan2.notes.join("\n"));
+  // a resource named flash.bin, before or after it, doesn't replace the flash image
+  const first = fwsc("FM-1_015", pkgFlash, [], [res(0xea000, 0x1000, "flash.bin")]);
+  for (const raw2 of [fwsc("FM-1_015", pkgFlash, [res(0xea000, 0x1000, "flash.bin")]), first]) assert.equal(f.packageFlash(f.parsePackage(raw2)).length, pkgFlash.length);
   const bad = fwsc("FM-1_015", pkgFlash, [res(0xea000, 0x1000)]);
   bad[bad.length - 1] ^= 1;
   assert.throws(() => f.parsePackage(bad), /res.bin CRC/);
-  // an SMK-37 calibration is kept on a unit set to FM-1, and a firmware reaching it refused
+  // an SMK-37 calibration is kept on a unit set to FM-1: no resource or firmware reaches it
   const marked = flash.slice();
   marked.set(new TextEncoder().encode("trimdat\0"), 0xc1224);
+  assert.match(one(res(0xc1000, 0x1000), marked)[0], /0xC1000-0xC1FFF holds this unit's factory data/);
   assert.throws(() => planFirmware(session(marked, FM1), fwsc("FM-1_015", marked.subarray(0, 0xc2000))), /factory data/);
+});
+
+test("on the SMK-37, nothing reaches what MIDI mode can't write", { skip: !need("smk37-016.fwsc") && "no test data" }, () => {
+  const pkgFlash = f.packageFlash(f.parsePackage(need("smk37-016.fwsc")));
+  const flash = new Uint8Array(f.FLASH_SIZE).fill(0xff);
+  flash.set(pkgFlash);
+  // BTIF (0xC0000), which stock 016 declares, is kept over MIDI
+  const plan = planFirmware(session(flash, SMK37), fwsc("SMK-37 Pro_016", pkgFlash, [{ type: f.RESOURCE_TYPE, addr: 0xc0000, name: "res.bin", data: new Uint8Array(0x1000) }]));
+  assert.ok(plan.warnings.some((w) => /res.bin is not written: 0xC0000-0xC0FFF can't be written over MIDI/.test(w)), plan.warnings.join("\n"));
+  // a firmware image reaching it is refused, not cut short
+  const long = new Uint8Array(0xc1000).fill(0xff);
+  long.set(pkgFlash);
+  assert.throws(() => planFirmware(session(flash, SMK37), fwsc("SMK-37 Pro_016", long)), /MIDI mode can't write/);
 });
 
 test("only firmware with its own updater is kept from the update route", () => {

@@ -525,7 +525,7 @@ impl Package {
         for i in 0..count {
             let e = enc(&list[i * 0x50..(i + 1) * 0x50], 0xFFFF);
             let (typ, dcrc, off, size) = (u16le(&e, 0), u16le(&e, 4), u32le(&e, 8) as usize, u32le(&e, 12) as usize);
-            if off + size > image.len() {
+            if off.checked_add(size).is_none_or(|end| end > image.len()) {
                 return err("damaged firmware package (file outside the image)");
             }
             let data = image[off..off + size].to_vec();

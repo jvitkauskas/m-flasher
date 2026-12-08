@@ -161,11 +161,12 @@ const inAny = (ranges, a) => ranges.some(([s, e]) => a < e && a + SECTOR > s);
 /** The change: sectors that differ, inside what MIDI mode can write, or a refusal. */
 function makePlan(title, current, target, board, notes, warnings) {
   const sectors = [];
+  const factory = factoryRanges(current, board);
   for (let a = 0; a < current.length; a += SECTOR) {
     let same = true;
     for (let i = 0; i < SECTOR; i++) if (current[a + i] !== target[a + i]) { same = false; break; }
     if (same) continue;
-    if (a < BOOT_AREA || a >= 0xff000 || inAny(board.keep, a)) throw refuse(`internal error: the change at ${hex(a, 5)} can't be written over MIDI`);
+    if (a < BOOT_AREA || a >= 0xff000 || inAny(board.keep, a) || inAny(factory, a)) throw refuse(`internal error: the change at ${hex(a, 5)} can't be written over MIDI`);
     sectors.push(a);
   }
   const runs = [];
@@ -210,7 +211,7 @@ export function planRestore(session, data, backupUnit) {
   const warnings = [];
   const target = flash.slice();
   target.set(data.subarray(BOOT_AREA, 0xff000), BOOT_AREA);
-  for (const [a, b] of board.keep) target.set(flash.subarray(a, b), a);
+  for (const [a, b] of [...board.keep, ...factoryRanges(flash, board)]) target.set(flash.subarray(a, b), a);
   notes.push("Restores firmware, settings and presets. The bootloader and the key area stay as they are.");
   if (!equal(data.subarray(0, BOOT_AREA), flash.subarray(0, BOOT_AREA))) {
     warnings.push("The backup's bootloader differs from this unit's. It isn't restored from here: use M-Flasher on a computer for that.");
@@ -247,9 +248,9 @@ export function planFirmware(session, raw) {
   const end = pkgFlash.length;
   const factory = factoryRanges(flash, board);
   if (overlaps(factory, BOOT_AREA, end)) throw refuse(`the package's firmware (${rangesText([[BOOT_AREA, end]])}) reaches this unit's factory data`);
+  if (overlaps(board.keep, BOOT_AREA, end)) throw refuse(`the package's firmware (${rangesText([[BOOT_AREA, end]])}) reaches what MIDI mode can't write: use M-Flasher on a computer`);
   const target = flash.slice();
   target.set(pkgFlash.subarray(BOOT_AREA), BOOT_AREA);
-  for (const [a, b] of board.keep) target.set(flash.subarray(a, b), a);
   notes.push(`Installs ${pkg.identity} (${rangesText([[BOOT_AREA, end]])}). The bootloader stays as it is.`);
   // resources that say where they go, as their own loader writes them (as src/ops.rs)
   const declared = appTable(padded, key).filter((e) => (e.attr === 0x12 || e.attr === 0x92) && e.addr >= end).map((e) => [e.addr, e.addr + e.len]);
@@ -261,7 +262,10 @@ export function planFirmware(session, raw) {
     let why = null;
     if (at === null) why = "it doesn't say where it goes, and only the firmware's own installer knows. If the firmware reports missing data, finish with its installer";
     else if (len === 0 || len % SECTOR) why = `its size (${hex(len)} bytes) is not whole sectors`;
-    else if (at % SECTOR || at < end || to > FLASH_SIZE) why = `its address ${hex(at, 5)} is inside the firmware, off a sector boundary, or runs past the flash`;
+    else if (to > FLASH_SIZE) why = `from its address ${hex(at, 5)} it runs past the flash`;
+    else if (at < BOOT_AREA) why = `its address ${hex(at, 5)} is in the boot area`;
+    else if (at < end) why = `its address ${hex(at, 5)} is inside the firmware`;
+    else if (at % SECTOR) why = `its address ${hex(at, 5)} is not on a sector boundary`;
     else if (!declared.some(([a, b]) => a <= at && to <= b)) why = `${rangesText([[at, to]])} is not inside one data region the firmware declares`;
     else if (overlaps(factory, at, to)) why = `${rangesText([[at, to]])} holds this unit's factory data`;
     else if (overlaps(board.keep, at, to)) why = `${rangesText([[at, to]])} can't be written over MIDI: use M-Flasher on a computer`;
@@ -273,10 +277,22 @@ export function planFirmware(session, raw) {
       warnings.push(`The package's ${r.name} is not written: ${why}.`);
       continue;
     }
-    const now = flash.subarray(at, to);
-    if (!equal(now, r.data) && now.some((b) => b !== 0xff)) warnings.push(`The package's ${r.name} replaces what this unit holds at ${rangesText([[at, to]])}. That comes back only from a backup.`);
-    target.set(r.data, at);
     written.push([r.name, at, to]);
+    if (equal(flash.subarray(at, to), r.data)) {
+      notes.push(`The package's ${r.name} is already in place (${rangesText([[at, to]])}).`);
+      continue;
+    }
+    // the sectors whose data it replaces
+    const replaced = [];
+    for (let s = at; s < to; s += SECTOR) {
+      const now = flash.subarray(s, s + SECTOR);
+      if (equal(now, r.data.subarray(s - at, s - at + SECTOR)) || now.every((b) => b === 0xff)) continue;
+      const last = replaced[replaced.length - 1];
+      if (last && last[1] === s) last[1] = s + SECTOR;
+      else replaced.push([s, s + SECTOR]);
+    }
+    if (replaced.length) warnings.push(`The package's ${r.name} replaces what this unit holds at ${rangesText(replaced)}. That comes back only from a backup.`);
+    target.set(r.data, at);
     notes.push(`Writes the package's ${r.name} (${rangesText([[at, to]])}).`);
   }
   return makePlan(`Install firmware ${pkg.identity}`, flash, target, board, notes, warnings);

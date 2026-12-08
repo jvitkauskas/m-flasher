@@ -409,7 +409,7 @@ impl<F: Flash> Session<F> {
         // resources that say where they go, written as their own loader writes them: whole
         // sectors, inside one of the data regions the firmware declares (not its own area)
         let declared: Vec<(usize, usize)> = regions(&padded).iter()
-            .map(|&(_, a, l)| (a as usize, a as usize + l as usize)).filter(|&(a, _)| a >= end).collect();
+            .map(|&(_, a, l)| (a as usize, (a as usize).saturating_add(l as usize))).filter(|&(a, _)| a >= end).collect();
         let map = sector_map(&self.flash, key, Some(board));
         let mut written: Vec<(&str, usize, usize)> = vec![];
         for r in &pkg.resources {
@@ -419,8 +419,10 @@ impl<F: Flash> Session<F> {
                 None => Some("it doesn't say where it goes, and only the firmware's own installer knows. If the \
                               firmware reports missing data, finish with its installer".to_string()),
                 Some(_) if len == 0 || len % SECTOR != 0 => Some(format!("its size (0x{len:X} bytes) is not whole sectors")),
-                Some(at) if at % SECTOR != 0 || at < end || to > FLASH_SIZE =>
-                    Some(format!("its address 0x{at:05X} is inside the firmware, off a sector boundary, or runs past the flash")),
+                Some(at) if to > FLASH_SIZE => Some(format!("from its address 0x{at:05X} it runs past the flash")),
+                Some(at) if at < BOOT_AREA => Some(format!("its address 0x{at:05X} is in the boot area")),
+                Some(at) if at < end => Some(format!("its address 0x{at:05X} is inside the firmware")),
+                Some(at) if at % SECTOR != 0 => Some(format!("its address 0x{at:05X} is not on a sector boundary")),
                 Some(at) if !declared.iter().any(|&(a, b)| a <= at && to <= b) =>
                     Some(format!("{} is not inside one data region the firmware declares", ranges_text(&[(at, to)]))),
                 Some(at) if factory.iter().any(|&(a, b)| at < b && a < to) =>
@@ -433,22 +435,34 @@ impl<F: Flash> Session<F> {
                 continue;
             }
             let at = r.addr.unwrap_or_default();
-            let now = &self.flash[at..to];
-            if now != &r.data[..] && now.iter().any(|&b| b != 0xFF) {
-                let mut what: Vec<String> = vec![];
-                for region in &map[at / SECTOR..to / SECTOR] {
-                    let name = region.name().to_lowercase();
-                    if *region != Region::Free && !what.contains(&name) {
-                        what.push(name);
-                    }
+            written.push((&r.name, at, to));
+            if self.flash[at..to] == r.data[..] {
+                notes.push(format!("The package's {} is already in place ({}).", r.name, ranges_text(&[(at, to)])));
+                continue;
+            }
+            // the sectors whose data it replaces, and what the installed firmware keeps there
+            let (mut replaced, mut what): (Vec<(usize, usize)>, Vec<String>) = (vec![], vec![]);
+            for s in (at..to).step_by(SECTOR) {
+                let now = &self.flash[s..s + SECTOR];
+                if now == &r.data[s - at..s - at + SECTOR] || now.iter().all(|&b| b == 0xFF) {
+                    continue;
                 }
+                match replaced.last_mut() {
+                    Some(last) if last.1 == s => last.1 = s + SECTOR,
+                    _ => replaced.push((s, s + SECTOR)),
+                }
+                let name = map[s / SECTOR].name().to_lowercase();
+                if map[s / SECTOR] != Region::Free && !what.contains(&name) {
+                    what.push(name);
+                }
+            }
+            if !replaced.is_empty() {
                 let what = if what.is_empty() { String::new() } else { format!(" ({})", what.join(", ")) };
                 warnings.push(format!("The package's {} replaces what this unit holds at {}{what}. That comes back only \
-                                       from a backup.", r.name, ranges_text(&[(at, to)])));
+                                       from a backup.", r.name, ranges_text(&replaced)));
             }
             target[at..to].copy_from_slice(&r.data);
             allowed.push((at, to));
-            written.push((&r.name, at, to));
             notes.push(format!("Writes the package's {} ({}).", r.name, ranges_text(&[(at, to)])));
         }
         Plan::new(format!("Install firmware {}", pkg.identity), &self.flash, target, allowed, notes, warnings)

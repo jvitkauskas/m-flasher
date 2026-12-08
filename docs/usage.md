@@ -118,8 +118,8 @@ Use the official `.fwsc` files from M-VAVE's website as they are: no
 conversion is needed. FM-1 **016** is supported, including its DX7 data file
 and new settings and sequencer layout. An install writes the package's flash
 image and what the package says goes elsewhere in flash, nothing else:
-settings, Bluetooth pairings, presets and sequences stay as they are, as with
-M-VAVE's updater and the custom firmwares' own installers.
+outside of that, settings, Bluetooth pairings, presets and sequences stay as
+they are, as with M-VAVE's updater and the custom firmwares' own installers.
 
 Some custom firmwares' packages also carry a resource, data the firmware reads in
 place (Shrub's wavetables, LOOM-8's and Polly's sounds and styles). One that

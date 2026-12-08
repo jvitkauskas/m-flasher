@@ -88,8 +88,9 @@ pub fn sector_map(flash: &[u8], key: u16, board: Option<&Board>) -> Vec<Region> 
         mark(Region::Firmware, BOOT_AREA, end);
         for e in table.iter().filter(|e| e.attr == 0x12 || e.attr == 0x92) {
             if let Some(r) = region_of(&e.name) {
-                if e.len > 0 && (e.addr + e.len) as usize <= flash.len() {
-                    mark(r, e.addr as usize, (e.addr + e.len) as usize);
+                let end = (e.addr as usize).saturating_add(e.len as usize);
+                if e.len > 0 && end <= flash.len() {
+                    mark(r, e.addr as usize, end);
                 }
             }
         }

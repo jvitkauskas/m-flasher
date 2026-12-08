@@ -218,7 +218,7 @@ export function parsePackage(raw) {
   if (0x40 + 0x50 * count > image.length) throw new Error("damaged firmware package (file list)");
   const list = image.subarray(0x40, 0x40 + 0x50 * count);
   if (crc16(list) !== u16(head, 2)) throw new Error("damaged firmware package (file list CRC)");
-  const files = {};
+  const files = Object.create(null); // names from the package: no inherited keys
   const resources = [];
   for (let i = 0; i < count; i++) {
     const e = enc(list.subarray(i * 0x50, (i + 1) * 0x50), 0xffff);
@@ -235,7 +235,7 @@ export function parsePackage(raw) {
     }
     // another file named flash.bin doesn't take the flash image's place
     const name = cstr(e.subarray(0x40));
-    if (file.type === 0 || !(name in files)) files[name] = file;
+    if (file.type === 0 || !Object.hasOwn(files, name)) files[name] = file;
   }
   const at = identity.lastIndexOf("_");
   return { identity, model: at >= 0 ? identity.slice(0, at) : identity, version: at >= 0 ? identity.slice(at + 1) : "", files, resources, image };
