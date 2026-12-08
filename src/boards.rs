@@ -25,6 +25,10 @@ pub struct Board {
     pub menu_key: &'static str,
     /// Per-unit data, never written from another unit's image.
     pub factory: &'static [(usize, usize)],
+    /// Whether every unit carries a factory marker found in its flash (the
+    /// SMK-37's calibration): such a model is not taken for certain from its
+    /// firmware's layout and a flash chip other models have too.
+    pub marked: bool,
 }
 
 pub static FM1: Board = Board {
@@ -38,6 +42,7 @@ pub static FM1: Board = Board {
     other_flash: &[0xB36014], // UCUN UC25HQ80, in units sold from late 2026
     menu_key: "PLAY",
     factory: &[KEY_MAC],
+    marked: false,
 };
 pub static SMK37: Board = Board {
     key: "smk37",
@@ -45,23 +50,30 @@ pub static SMK37: Board = Board {
     tag: "smk37",
     models: &["SMK-37 Pro", "SMK-37 Elite"],
     flash_id: 0xEB6014,
-    other_flash: &[],
+    other_flash: &[0xB36014], // the FM-1's newer chip, in SMK-37 Elites sold from late 2026
     menu_key: "SEQ PLAY",
     factory: &[(0xC1000, 0xC2000), KEY_MAC], // USRTRIM: factory key and pad calibration
+    marked: true,
 };
 pub static BOARDS: [&Board; 2] = [&FM1, &SMK37];
 
-/// The flash chip's ID as shown, with which of the FM-1's two chips it is: firmware
-/// written before the newer one came may not work on it (not save, say).
+/// The flash chip's ID as shown, with whether it is a model's first chip or the
+/// newer one: firmware written before the newer one came may not work on it (not
+/// save, say).
 pub fn flash_text(id: u32) -> String {
-    let which = if id == FM1.flash_id {
-        " (old)"
-    } else if FM1.other_flash.contains(&id) {
+    let which = if BOARDS.iter().any(|b| b.other_flash.contains(&id)) {
         " (new)"
+    } else if BOARDS.iter().any(|b| b.flash_id == id) {
+        " (old)"
     } else {
         ""
     };
     format!("0x{id:06X}{which}")
+}
+
+/// The models a flash chip has been seen in.
+fn boards_with_flash(id: u32) -> Vec<&'static Board> {
+    BOARDS.iter().copied().filter(|b| b.flash_id == id || b.other_flash.contains(&id)).collect()
 }
 
 /// Whether m-bootloader has been run on this flash chip.
@@ -114,6 +126,9 @@ impl Analysis {
 
     fn model(&mut self, flash: &[u8], flash_id: Option<u32>, key: u16) {
         let ev = &mut self.evidence;
+        // each signal says which model it points to; a flash chip seen in more
+        // than one model fits each of them, and is shown once
+        let mut shared: Option<(Vec<&'static Board>, String)> = None;
         if let Some((tag, _)) = stored_bootloader(flash).and_then(|b| bootloader_identity(&b)) {
             for b in BOARDS {
                 if b.tag == tag {
@@ -139,26 +154,38 @@ impl Analysis {
             ev.push((&FM1, false, "the firmware uses the FM-1 flash layout".into()));
         }
         if let Some(id) = flash_id {
-            for b in BOARDS {
-                if id == b.flash_id || b.other_flash.contains(&id) {
-                    ev.push((b, false, format!("flash chip {}", flash_text(id))));
-                }
+            let text = format!("flash chip {}", flash_text(id));
+            match boards_with_flash(id)[..] {
+                [] => {}
+                [b] => ev.push((b, false, text)),
+                ref several => shared = Some((several.to_vec(), text)),
             }
         }
+        let fits = |b: &Board| shared.as_ref().is_none_or(|(on, _)| on.iter().any(|o| o.key == b.key));
         let mut strong: Vec<&'static Board> = ev.iter().filter(|e| e.1).map(|e| e.0).collect();
         let mut weak: Vec<&'static Board> = ev.iter().filter(|e| !e.1).map(|e| e.0).collect();
-        strong.dedup_by(|a, b| a.key == b.key);
         strong.sort_by_key(|b| b.key);
         strong.dedup_by(|a, b| a.key == b.key);
         weak.sort_by_key(|b| b.key);
         weak.dedup_by(|a, b| a.key == b.key);
         if strong.len() == 1 {
             self.board = Some(strong[0]);
-            self.certain = weak.iter().all(|b| b.key == strong[0].key);
+            self.certain = weak.iter().all(|b| b.key == strong[0].key) && fits(strong[0]);
         } else if strong.is_empty() && weak.len() == 1 {
-            // two independent signals that agree (layout and flash chip), nothing against
+            // two independent signals that agree (layout and flash chip), nothing against.
+            // A chip of more than one model is the second only for a model without a
+            // marker of its own (the FM-1): an SMK-37 without its calibration, on that
+            // chip, may be an FM-1 with the SMK-37's firmware.
             self.board = Some(weak[0]);
-            self.certain = ev.iter().filter(|e| e.0.key == weak[0].key).count() >= 2;
+            let shared_counts = shared.is_some() && !weak[0].marked;
+            let signals = ev.iter().filter(|e| e.0.key == weak[0].key).count() + usize::from(shared_counts);
+            self.certain = fits(weak[0]) && signals >= 2;
+        }
+        // shown once, under the model found if it fits; a chip seen in more than
+        // one model says nothing about which on its own
+        if let Some((on, text)) = shared {
+            let board = self.board.filter(|b| on.iter().any(|o| o.key == b.key)).unwrap_or(on[0]);
+            self.evidence.push((board, false, text));
         }
     }
 

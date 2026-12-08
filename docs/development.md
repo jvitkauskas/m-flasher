@@ -101,6 +101,11 @@ Puya P25Q80H (`0x856014`). Owners report backups and restores with M-Flasher on
 it, and many report m-bootloader working on it, so M-Flasher no longer warns about
 it. Early on, one unit did not start after m-bootloader 1.1 or 1.2 was installed,
 and why is not known ([#13](https://github.com/jvitkauskas/m-flasher/issues/13)).
+Some SMK-37 Elites sold from late 2026 have it too, in place of the `0xEB6014` flash:
+an owner reports m-bootloader and a firmware that saves to flash working on it
+([#73](https://github.com/jvitkauskas/m-flasher/issues/73)). As both models have
+it, the chip no longer tells them apart: it fits either, and confirms only an
+FM-1's firmware layout, as the FM-1 has no factory marker of its own.
 
 m-bootloader 1.3 and flash loader 1.3, on an SMK-37 Pro from Linux: installing
 it, booting its firmware and stock 016, swapping with the older loader in both
