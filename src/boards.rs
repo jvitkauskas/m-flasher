@@ -25,6 +25,10 @@ pub struct Board {
     pub menu_key: &'static str,
     /// Per-unit data, never written from another unit's image.
     pub factory: &'static [(usize, usize)],
+    /// Whether every unit carries a factory marker found in its flash (the
+    /// SMK-37's calibration): such a model is not taken for certain from its
+    /// firmware's layout and a flash chip other models have too.
+    pub marked: bool,
 }
 
 pub static FM1: Board = Board {
@@ -38,6 +42,7 @@ pub static FM1: Board = Board {
     other_flash: &[0xB36014], // UCUN UC25HQ80, in units sold from late 2026
     menu_key: "PLAY",
     factory: &[KEY_MAC],
+    marked: false,
 };
 pub static SMK37: Board = Board {
     key: "smk37",
@@ -48,6 +53,7 @@ pub static SMK37: Board = Board {
     other_flash: &[0xB36014], // the FM-1's newer chip, in SMK-37 Elites sold from late 2026
     menu_key: "SEQ PLAY",
     factory: &[(0xC1000, 0xC2000), KEY_MAC], // USRTRIM: factory key and pad calibration
+    marked: true,
 };
 pub static BOARDS: [&Board; 2] = [&FM1, &SMK37];
 
@@ -166,9 +172,13 @@ impl Analysis {
             self.board = Some(strong[0]);
             self.certain = weak.iter().all(|b| b.key == strong[0].key) && fits(strong[0]);
         } else if strong.is_empty() && weak.len() == 1 {
-            // two independent signals that agree (layout and flash chip), nothing against
+            // two independent signals that agree (layout and flash chip), nothing against.
+            // A chip of more than one model is the second only for a model without a
+            // marker of its own (the FM-1): an SMK-37 without its calibration, on that
+            // chip, may be an FM-1 with the SMK-37's firmware.
             self.board = Some(weak[0]);
-            let signals = ev.iter().filter(|e| e.0.key == weak[0].key).count() + usize::from(shared.is_some());
+            let shared_counts = shared.is_some() && !weak[0].marked;
+            let signals = ev.iter().filter(|e| e.0.key == weak[0].key).count() + usize::from(shared_counts);
             self.certain = fits(weak[0]) && signals >= 2;
         }
         // shown once, under the model found if it fits; a chip seen in more than

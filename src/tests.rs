@@ -146,6 +146,11 @@ fn image_016(identity: &[u8]) -> Vec<u8> {
 
 /// The same again, declaring its settings (VM) at `vm_at`.
 fn image_016_vm(identity: &[u8], vm_at: usize) -> Vec<u8> {
+    image_016_with(identity, vm_at, &[])
+}
+
+/// The same again, with `more` regions (name, attribute, address, length).
+fn image_016_with(identity: &[u8], vm_at: usize, more: &[(&'static str, u8, usize, usize)]) -> Vec<u8> {
     let mut flash = vec![0xFF; FLASH_SIZE];
     let mut app = vec![0xFF; 0x1C0];
     let files: [(&str, usize, &[u8]); 3] = [
@@ -160,6 +165,7 @@ fn image_016_vm(identity: &[u8], vm_at: usize) -> Vec<u8> {
         ("VM", 0x12, vm_at, 0x20000, 0xFFFF), ("PRCT", 0x92, 0, 0xA9000, 0xFFFF),
         ("SEQ64", 0x92, 0xDA000, 0x12000, 0xFFFF), ("BTIF", 0x92, 0xEC000, 0x1000, 0xFFFF),
     ]);
+    entries.extend(more.iter().map(|&(name, attr, addr, len)| (name, attr, addr, len, 0xFFFF)));
     for (i, (name, attr, addr, len, dcrc)) in entries.iter().enumerate() {
         let mut e = [0u8; 32];
         e[2..4].copy_from_slice(&dcrc.to_le_bytes());
@@ -418,6 +424,20 @@ fn the_newer_flash_chip_on_an_smk37_leaves_it_certain() {
     assert_eq!(chip.len(), 1, "shown once: {:?}", a.evidence);
     assert_eq!((chip[0].0, chip[0].2.as_str()), (&SMK37, "flash chip 0xB36014 (new)"));
     assert!(!Analysis::new(&flash, Some(FM1.flash_id), CHIP_KEY).certain, "the FM-1's older chip is against it");
+}
+
+/// From review: a newer FM-1 with the SMK-37's firmware has only that firmware's
+/// layout for the SMK-37, and the chip both models have does not confirm it. The
+/// FM-1, without a marker of its own, is still confirmed by it, as before.
+#[test]
+fn a_flash_chip_of_both_models_confirms_only_an_unmarked_one() {
+    let smk_layout = image_016_with(b"SMK-37 Pro_016\0", 0xBA000, &[("USRTRIM", 0x12, 0xC1000, 0x1000)]);
+    let a = Analysis::new(&smk_layout, Some(0xB36014), CHIP_KEY);
+    assert!(a.evidence.iter().any(|e| e.2 == "the firmware has the SMK-37 calibration area"), "{:?}", a.evidence);
+    assert_eq!((a.board, a.certain), (Some(&SMK37), false), "{:?}", a.evidence);
+    assert!(Analysis::new(&smk_layout, Some(SMK37.flash_id), CHIP_KEY).certain, "a chip only the SMK-37 has");
+    let a = Analysis::new(&fm1_016_image(), Some(0xB36014), CHIP_KEY);
+    assert_eq!((a.board, a.certain), (Some(&FM1), true));
 }
 
 #[test]

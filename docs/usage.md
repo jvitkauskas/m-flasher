@@ -132,8 +132,8 @@ area. The app warns before such a cross-flash, because the unit then reports
 itself as the other model and M-UPGRADE only accepts that model's packages. The
 backup made before the write brings the original firmware back.
 
-**Old and new flash chips:** FM-1s and SMK-37 Elites sold from late 2026 have
-another flash chip, shown under **Device info** as `0xB36014 (new)`; earlier
+**Old and new flash chips:** FM-1s sold from late 2026, and some SMK-37 Elites
+from then, have another flash chip, shown under **Device info** as `0xB36014 (new)`; earlier
 ones show `0x856014 (old)` (FM-1) or `0xEB6014 (old)` (SMK-37). Firmware written
 before the new chip came may not work fully on it: some keep settings only until
 the unit is switched off. Before installing a custom firmware on a unit with the
