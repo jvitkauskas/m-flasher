@@ -97,15 +97,50 @@ test("installing firmware writes only the package", { skip: !need("fm1-015.fwsc"
   assert.ok(plan.sectors.every((a) => a >= f.BOOT_AREA && a < 0x93000));
 });
 
+test("the SMK-37's markers outweigh a firmware with the FM-1's layout", { skip: !(need("smk37-stock.bin") && need("fm1-015.fwsc")) && "no test data" }, () => {
+  // Shrub's SMK-37 build declares the FM-1's layout: the unit stays an SMK-37
+  const flash = need("smk37-stock.bin");
+  flash.set(f.packageFlash(f.parsePackage(need("fm1-015.fwsc"))).subarray(0x4000, 0x4200), 0x4000);
+  const a = analyse(flash, SMK37.flashId, CHIP_KEY);
+  assert.ok(a.evidence.some((e) => e[2].includes("FM-1 flash layout")));
+  assert.equal(a.board, SMK37);
+  assert.ok(a.certain);
+  assert.ok(analyse(flash, null, CHIP_KEY).certain);
+  assert.ok(analyse(flash, 0xb36014, CHIP_KEY).certain, "the newer chip is in both models");
+  // a flash chip only the FM-1 has is hardware against it: asked
+  assert.ok(!analyse(flash, FM1.flashId, CHIP_KEY).certain);
+});
+
 test("only firmware with its own updater is kept from the update route", () => {
   for (const id of ["SMK-37_930", "ota-SMK-37_930", "SMK-37_901"]) assert.ok(hasOwnUpdater(id), id);
   for (const id of ["SMK-37 Pro_016", "SMK-37 Pro_900", "SMK-37 Elite_920", "SMK-37+VA_102", "FM-1_918", "ota-SMK-37 Pro_900", null]) assert.ok(!hasOwnUpdater(id), id);
   assert.equal(variantOf("SMK-37"), null);
 });
 
-test("the FM-1's two flash chips are told apart", () => {
+test("each model's first flash chip and the newer one in both are told apart", () => {
   assert.equal(flashText(0x856014), "0x856014 (old)");
   assert.equal(flashText(0xb36014), "0xB36014 (new)");
-  assert.equal(flashText(0xeb6014), "0xEB6014", "the SMK-37 has one");
+  assert.equal(flashText(0xeb6014), "0xEB6014 (old)");
   assert.equal(flashText(0xef4014), "0xEF4014");
+});
+
+test("the newer flash chip, in both models, confirms only one without a marker", { skip: !(need("smk37-stock.bin") && need("fm1-stock.bin")) && "no test data" }, () => {
+  // the SMK-37 with its calibration, on the newer chip (#73)
+  const smk = analyse(need("smk37-stock.bin"), 0xb36014, CHIP_KEY);
+  assert.equal(smk.board, SMK37);
+  assert.ok(smk.certain);
+  assert.deepEqual(smk.evidence.filter((e) => e[2].startsWith("flash chip")).map((e) => [e[0], e[2]]), [[SMK37, "flash chip 0xB36014 (new)"]]);
+  // the FM-1, without a marker of its own: its layout and the chip
+  const fm1 = analyse(need("fm1-stock.bin"), 0xb36014, CHIP_KEY);
+  assert.equal(fm1.board, FM1);
+  assert.ok(fm1.certain);
+  // an SMK-37 layout without the calibration, on that chip, may be an FM-1 with the SMK-37's firmware
+  const unmarked = need("smk37-stock.bin");
+  unmarked.fill(0xff, 0xc1000, 0xc2000);
+  const a = analyse(unmarked, 0xb36014, CHIP_KEY);
+  assert.equal(a.board, SMK37);
+  assert.ok(!a.certain);
+  assert.ok(analyse(unmarked, SMK37.flashId, CHIP_KEY).certain, "a chip only the SMK-37 has");
+  // alone, it says neither
+  assert.equal(analyse(new Uint8Array(f.FLASH_SIZE).fill(0xff), 0xb36014, CHIP_KEY).board, null);
 });

@@ -12,20 +12,24 @@ const KEY_MAC = [0xff000, FLASH_SIZE];
 
 export const FM1 = {
   key: "fm1", name: "FM-1", tag: "fm1", models: ["FM-1", "MiniFM"], flashId: 0x856014, otherFlash: [0xb36014],
-  factory: [KEY_MAC], keep: [],
+  factory: [KEY_MAC], keep: [], marked: false,
 };
 export const SMK37 = {
-  key: "smk37", name: "SMK-37 Pro / Elite", tag: "smk37", models: ["SMK-37 Pro", "SMK-37 Elite"], flashId: 0xeb6014, otherFlash: [],
-  factory: [[0xc1000, 0xc2000], KEY_MAC], keep: [[0xc0000, 0xc2000]],
+  key: "smk37", name: "SMK-37 Pro / Elite", tag: "smk37", models: ["SMK-37 Pro", "SMK-37 Elite"], flashId: 0xeb6014, otherFlash: [0xb36014],
+  // marked: every unit carries a factory marker found in its flash (the calibration)
+  factory: [[0xc1000, 0xc2000], KEY_MAC], keep: [[0xc0000, 0xc2000]], marked: true,
 };
 export const BOARDS = [FM1, SMK37];
 
 export const flashTested = (id) => BOARDS.some((b) => b.flashId === id || b.otherFlash.includes(id));
 
-// The flash chip's ID as shown, with which of the FM-1's two chips it is: firmware written
-// before the newer one came may not work on it (not save, say).
+// The flash chip's ID as shown, with whether it is a model's first chip or the newer one (now in
+// both): firmware written before the newer one came may not work on it (not save, say).
 export const flashText = (id) =>
-  hex(id, 6) + (id === FM1.flashId ? " (old)" : FM1.otherFlash.includes(id) ? " (new)" : "");
+  hex(id, 6) + (BOARDS.some((b) => b.otherFlash.includes(id)) ? " (new)" : BOARDS.some((b) => b.flashId === id) ? " (old)" : "");
+
+/** The models a flash chip has been seen in. */
+const boardsWithFlash = (id) => (id == null ? [] : BOARDS.filter((b) => id === b.flashId || b.otherFlash.includes(id)));
 
 const matches = (flash, at, text) => {
   const bytes = new TextEncoder().encode(text);
@@ -80,19 +84,30 @@ export function analyse(flash, flashId, key) {
     || (region("VM") === 0xba000 && region("SEQ64") === 0xda000 && region("BTIF") === 0xec000)) {
     evidence.push([FM1, false, "the firmware uses the FM-1 flash layout"]);
   }
-  if (flashId != null) for (const b of BOARDS) if (flashId === b.flashId || b.otherFlash.includes(flashId)) evidence.push([b, false, `flash chip ${flashText(flashId)}`]);
+  // a flash chip seen in more than one model fits each of them, and is shown once (as src/boards.rs)
+  const chip = boardsWithFlash(flashId);
+  const chipText = `flash chip ${flashText(flashId ?? 0)}`;
+  if (chip.length === 1) evidence.push([chip[0], false, chipText]);
+  const shared = chip.length > 1 ? chip : null;
+  const fits = (b) => !shared || shared.some((o) => o.key === b.key);
   const keys = (strong) => [...new Set(evidence.filter((e) => e[1] === strong).map((e) => e[0].key))];
   const strong = keys(true);
   const weak = keys(false);
   let board = null;
   let certain = false;
   if (strong.length === 1) {
+    // what the unit carries decides; the firmware's layout doesn't outweigh it, only a flash chip
+    // never seen in this model does
     board = BOARDS.find((b) => b.key === strong[0]);
-    certain = weak.every((k) => k === strong[0]);
+    certain = !chip.length || chip.some((b) => b.key === strong[0]);
   } else if (!strong.length && weak.length === 1) {
+    // two independent signals that agree (layout and flash chip), nothing against. A chip of more
+    // than one model is the second only for a model without a marker of its own (the FM-1)
     board = BOARDS.find((b) => b.key === weak[0]);
-    certain = evidence.filter((e) => e[0].key === weak[0]).length >= 2;
+    const signals = evidence.filter((e) => e[0].key === weak[0]).length + (shared && !board.marked ? 1 : 0);
+    certain = fits(board) && signals >= 2;
   }
+  if (shared) evidence.push([board && fits(board) ? board : shared[0], false, chipText]);
 
   let bootloaderKind;
   let bootloaderText;

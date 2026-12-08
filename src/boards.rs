@@ -169,8 +169,14 @@ impl Analysis {
         weak.sort_by_key(|b| b.key);
         weak.dedup_by(|a, b| a.key == b.key);
         if strong.len() == 1 {
+            // what the unit carries decides. The firmware's layout is that firmware's
+            // choice (Shrub's SMK-37 build uses the FM-1's) and doesn't outweigh it;
+            // only a flash chip never seen in this model does.
             self.board = Some(strong[0]);
-            self.certain = weak.iter().all(|b| b.key == strong[0].key) && fits(strong[0]);
+            self.certain = flash_id.is_none_or(|id| {
+                let on = boards_with_flash(id);
+                on.is_empty() || on.iter().any(|b| b.key == strong[0].key)
+            });
         } else if strong.is_empty() && weak.len() == 1 {
             // two independent signals that agree (layout and flash chip), nothing against.
             // A chip of more than one model is the second only for a model without a

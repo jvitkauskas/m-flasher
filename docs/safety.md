@@ -8,9 +8,12 @@ backup can repair.
 - The flash is read when the unit connects and checked against a CRC32 the
   chip computes itself. If they differ, nothing is written.
 - The model is identified from the flash: the SMK-37's factory calibration,
-  m-bootloader's board tag, the firmware's layout, the flash chip. If
-  it is not certain, the app says so and asks; a package or bootloader for the
-  other model is refused.
+  m-bootloader's board tag, the firmware's layout, the flash chip. The
+  calibration or the board tag decides, unless they disagree or the flash chip
+  is only seen in the other model; a firmware's layout is that firmware's choice
+  (Shrub's SMK-37 build uses the FM-1's) and decides only when nothing else
+  does. If it is not certain, the app says so and asks; a package or bootloader
+  for the other model is refused.
 - A firmware package must be for the connected model, and its firmware must
   decrypt with this unit's chip key. The same goes for a package the stock
   bootloader is put back from, as its boot area replaces the unit's.
