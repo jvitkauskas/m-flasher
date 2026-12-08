@@ -188,11 +188,52 @@ jobs:
       - uses: actions/setup-python@v7
         with:
           python-version: '3.12'
+      - name: The signing certificate and the notary key
+        # Developer ID: on pushes (branches and tags), where the secrets are set;
+        # not on pull requests (no secrets in a fork's), which are signed ad-hoc.
+        # The certificate goes into a keychain of its own, with Apple's
+        # intermediate certificate it is issued under.
+        id: signing
+        env:
+          MACOS_CERTIFICATE: ${{ secrets.MACOS_CERTIFICATE }}
+          MACOS_CERTIFICATE_PASSWORD: ${{ secrets.MACOS_CERTIFICATE_PASSWORD }}
+          NOTARY_KEY: ${{ secrets.NOTARY_KEY }}
+        run: |
+          if [ -z "$MACOS_CERTIFICATE" ] || [ "$GITHUB_EVENT_NAME" != push ]; then
+            echo "signing: ad-hoc, the app stays unsigned"
+            exit 0
+          fi
+          keychain=$RUNNER_TEMP/signing.keychain-db
+          password=$(openssl rand -hex 24)
+          security create-keychain -p "$password" "$keychain"
+          security set-keychain-settings -lut 21600 "$keychain"
+          security unlock-keychain -p "$password" "$keychain"
+          printf %s "$MACOS_CERTIFICATE" | base64 --decode > "$RUNNER_TEMP/certificate.p12"
+          security import "$RUNNER_TEMP/certificate.p12" -k "$keychain" -f pkcs12 \
+            -P "$MACOS_CERTIFICATE_PASSWORD" -T /usr/bin/codesign
+          rm "$RUNNER_TEMP/certificate.p12"
+          curl -fsSL -o "$RUNNER_TEMP/DeveloperIDG2CA.cer" https://www.apple.com/certificateauthority/DeveloperIDG2CA.cer
+          security import "$RUNNER_TEMP/DeveloperIDG2CA.cer" -k "$keychain"
+          security set-key-partition-list -S apple-tool:,apple: -k "$password" "$keychain" > /dev/null
+          security list-keychains -d user -s "$keychain" $(security list-keychains -d user | tr -d '"')
+          security find-identity -v -p codesigning "$keychain"
+          printf %s "$NOTARY_KEY" | base64 --decode > "$RUNNER_TEMP/notary.p8"
+          echo "keychain=$keychain" >> "$GITHUB_OUTPUT"
       - name: The app and the disk image
+        env:
+          MACOS_SIGNING_IDENTITY: ${{ steps.signing.outputs.keychain && secrets.MACOS_SIGNING_IDENTITY || '' }}
+          NOTARY_KEY: ${{ steps.signing.outputs.keychain && format('{0}/notary.p8', runner.temp) || '' }}
+          NOTARY_KEY_ID: ${{ secrets.NOTARY_KEY_ID }}
+          NOTARY_ISSUER_ID: ${{ secrets.NOTARY_ISSUER_ID }}
         run: |
           v=$(sed -n 's/^version = "\(.*\)"/\1/p' Cargo.toml | head -1)
           macos/package.sh m-flasher "$v" dist
           mv dist/M-Flasher-$v-macos.dmg M-Flasher-macos.dmg
+      - name: Remove the keychain and the notary key
+        if: always() && steps.signing.outputs.keychain
+        run: |
+          security delete-keychain "${{ steps.signing.outputs.keychain }}"
+          rm -f "$RUNNER_TEMP/notary.p8"
       - uses: actions/upload-artifact@v7
         with:
           name: M-Flasher-macos

@@ -25,9 +25,8 @@ Please open an issue with the threat's name.
 
 **macOS** (11 or newer, Apple silicon and Intel). Open
 `M-Flasher-…-macos.dmg` and drag M-Flasher to Applications. The first time
-macOS blocks it, as it is not signed with an Apple certificate: **System
-Settings → Privacy & Security → Open Anyway**. ([Donations](../README.md#support)
-would pay for the certificate.) When the app finds the unit:
+macOS asks whether to open an app downloaded from the Internet: **Open**. When
+the app finds the unit:
 
 - it asks for your password in the system's dialog: only an administrator may
   take a USB device from macOS's disk driver;

@@ -16,14 +16,13 @@
   <rect x="36" y="306" width="648" height="176" rx="12" fill="#28221f"/>
   <text x="60" y="336" font-family="Barlow Condensed" font-weight="600" font-size="14" letter-spacing="4" fill="#b6a2e6">FIRST LAUNCH</text>
   <g font-family="Barlow Condensed" font-weight="700" font-size="18" fill="#7be8bb">
-    <text x="60" y="368">1</text>
-    <text x="60" y="423">2</text>
-    <text x="60" y="455">3</text>
+    <text x="60" y="374">1</text>
+    <text x="60" y="414">2</text>
+    <text x="60" y="454">3</text>
   </g>
   <g font-family="Barlow Condensed" font-weight="600" font-size="18" fill="#e9e4dc">
-    <text x="80" y="368">Open M-Flasher from Applications. It is not signed, so macOS blocks it the first</text>
-    <text x="80" y="391">time: <tspan font-weight="700" fill="#7be8bb">System Settings → Privacy &amp; Security → Open Anyway</tspan>, then confirm.</text>
-    <text x="80" y="423">When it finds the unit, macOS asks for your password: download mode needs it.</text>
-    <text x="80" y="455">When macOS asks to let it access files on a removable volume (the unit), choose <tspan font-weight="700" fill="#7be8bb">Allow</tspan>.</text>
+    <text x="80" y="374">Open M-Flasher from Applications. Asked whether to open an app from the Internet: <tspan font-weight="700" fill="#7be8bb">Open</tspan>.</text>
+    <text x="80" y="414">When it finds the unit, macOS asks for your password: download mode needs it.</text>
+    <text x="80" y="454">When macOS asks to let it access files on a removable volume (the unit), choose <tspan font-weight="700" fill="#7be8bb">Allow</tspan>.</text>
   </g>
 </svg>
