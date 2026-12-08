@@ -398,8 +398,30 @@ impl<F: Flash> Session<F> {
         let (start, end) = (BOOT_AREA, pkg.flash.len());
         let mut target = self.flash.clone();
         target[start..end].copy_from_slice(&pkg.flash[start..end]);
-        let allowed = vec![(start, end)];
+        let mut allowed = vec![(start, end)];
         notes.push(format!("Installs {} ({}).", pkg.identity, ranges_text(&allowed)));
+        // resources that say where they go, as their own loader would write them
+        let declared = regions(&padded);
+        for r in &pkg.resources {
+            let Some(at) = r.addr else {
+                warnings.push(format!("The package's {} is not written: it doesn't say where it goes, and only the \
+                                       firmware's own installer knows. If the firmware reports missing data, finish \
+                                       with its installer.", r.name));
+                continue;
+            };
+            let to = at.saturating_add(r.data.len().next_multiple_of(SECTOR));
+            let inside = declared.iter().any(|(_, a, l)| *a as usize <= at && to <= *a as usize + *l as usize);
+            let clear = !board.factory.iter().any(|&(a, b)| at < b && a < to);
+            if at % SECTOR != 0 || r.data.is_empty() || at < end || to > FLASH_SIZE || !inside || !clear {
+                warnings.push(format!("The package's {} is not written: its address (0x{at:05X}) is not in a region \
+                                       the firmware declares, or overlaps the firmware or this unit's own data.", r.name));
+                continue;
+            }
+            target[at..at + r.data.len()].copy_from_slice(&r.data);
+            target[at + r.data.len()..to].fill(0xFF);
+            allowed.push((at, to));
+            notes.push(format!("Writes the package's {} ({}).", r.name, ranges_text(&[(at, to)])));
+        }
         Plan::new(format!("Install firmware {}", pkg.identity), &self.flash, target, allowed, notes, warnings)
     }
 

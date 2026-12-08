@@ -5,7 +5,7 @@
 //! skipped without it.
 
 use crate::boards::{Analysis, CHIP_KEY, FLASH_SIZE, FM1, SMK37, flash_text};
-use crate::formats::{AppStatus, BOOT_AREA, BOOT_AT, CONFIG_AT, CONFIG_KEY, CONFIG_SIZE, Package, app_files_status, app_table, boot_table, bootloader_identity,
+use crate::formats::{AppStatus, BOOT_AREA, BOOT_AT, CONFIG_AT, CONFIG_KEY, CONFIG_SIZE, Package, RESOURCE_TYPE, app_files_status, app_table, boot_table, bootloader_identity,
                      build_boot_area, crc16, enc, stored_bootloader};
 use crate::jl::Flash;
 use crate::ops::{Error, Plan, Session, bundled_bootloader};
@@ -207,21 +207,35 @@ fn fm1_016_identification_map_and_dx7_checksum() {
 /// A .fwsc with `flash` as its flash.bin and `identity` woven in, as
 /// `Package::parse` documents the format.
 fn package(identity: &str, flash: &[u8]) -> Vec<u8> {
-    const LIST_END: usize = 0x40 + 0x50;
-    let mut entry = [0u8; 0x50];
-    entry[4..6].copy_from_slice(&crc16(flash).to_le_bytes());
-    entry[8..12].copy_from_slice(&(LIST_END as u32).to_le_bytes());
-    entry[12..16].copy_from_slice(&(flash.len() as u32).to_le_bytes());
-    entry[0x40..0x49].copy_from_slice(b"flash.bin");
-    let list = enc(&entry, 0xFFFF);
+    package_with(identity, flash, &[])
+}
+
+/// The same, with more entries after flash.bin: (type, word at 0x14, name, data).
+fn package_with(identity: &str, flash: &[u8], more: &[(u16, u32, &str, &[u8])]) -> Vec<u8> {
+    let files: Vec<(u16, u32, &str, &[u8])> = [(0, 0, "flash.bin", flash)].into_iter().chain(more.iter().copied()).collect();
+    let mut off = 0x40 + 0x50 * files.len();
+    let mut list = vec![];
+    for &(typ, word, name, data) in &files {
+        let mut entry = [0u8; 0x50];
+        entry[0..2].copy_from_slice(&typ.to_le_bytes());
+        entry[4..6].copy_from_slice(&crc16(data).to_le_bytes());
+        entry[8..12].copy_from_slice(&(off as u32).to_le_bytes());
+        entry[12..16].copy_from_slice(&(data.len() as u32).to_le_bytes());
+        entry[0x14..0x18].copy_from_slice(&word.to_le_bytes());
+        entry[0x40..0x40 + name.len()].copy_from_slice(name.as_bytes());
+        list.extend_from_slice(&enc(&entry, 0xFFFF));
+        off += data.len();
+    }
     let mut head = [0u8; 0x40];
     head[2..4].copy_from_slice(&crc16(&list).to_le_bytes());
-    head[8..10].copy_from_slice(&1u16.to_le_bytes());
+    head[8..10].copy_from_slice(&(files.len() as u16).to_le_bytes());
     let crc = crc16(&head[2..]);
     head[..2].copy_from_slice(&crc.to_le_bytes());
     let mut image = enc(&head, 0xFFFF);
     image.extend_from_slice(&list);
-    image.extend_from_slice(flash);
+    for &(_, _, _, data) in &files {
+        image.extend_from_slice(data);
+    }
     let mut raw = vec![];
     for i in 0..20 {
         raw.extend_from_slice(&image[i * 47..(i + 1) * 47]);
@@ -916,6 +930,53 @@ fn firmware_writes_only_the_package() {
     assert_eq!(p.allowed, vec![(BOOT_AREA, end)]);
     assert!(p.sectors.iter().all(|&a| (BOOT_AREA..end).contains(&a)));
     assert_eq!(&p.target[end..], &s.flash[end..], "settings, pairings and calibration are kept");
+}
+
+#[test]
+fn package_resources_with_an_address_are_written() {
+    // Shrub's layout: its wavetables (res.bin) say 0xEA000, the USR region its app table declares
+    let image = image_016_with(b"FM-1_016\0", 0xBA000, &[("USR", 0x92, 0xEA000, 0x12000)]);
+    let res: Vec<u8> = (0..0x11800).map(|i| (i % 251) as u8).collect();
+    let raw = package_with("FM-1_016", &image[..0xA9000],
+                           &[(RESOURCE_TYPE, 0xEA000, "res.bin", &res), (102, 0, "crcs.bin", &[1, 2, 3])]);
+    let mut flash = image.clone();
+    flash[0xEA000..0xFC000].fill(0x55);
+    let mut s = fm1_session(flash.clone(), "resource-written");
+    let p = s.plan_firmware(&raw).unwrap();
+    assert!(p.warnings.is_empty(), "{:?}", p.warnings);
+    assert_eq!(p.allowed, vec![(BOOT_AREA, 0xA9000), (0xEA000, 0xFC000)]);
+    assert!(p.notes.iter().any(|n| n.contains("res.bin (0xEA000-0xFBFFF)")), "{:?}", p.notes);
+    apply(&mut s, &p).unwrap();
+    assert_eq!(s.dev.mem[0xEA000..0xFB800], res[..]);
+    assert!(s.dev.mem[0xFB800..0xFC000].iter().all(|&b| b == 0xFF), "the rest of its last sector is erased");
+    assert_eq!(s.dev.mem[0xA9000..0xEA000], flash[0xA9000..0xEA000]);
+    assert_eq!(s.dev.mem[0xFC000..], flash[0xFC000..]);
+}
+
+#[test]
+fn package_resources_go_only_where_the_firmware_declares() {
+    let image = image_016_with(b"FM-1_016\0", 0xBA000,
+                               &[("USR", 0x92, 0xEA000, 0x6000), ("TAIL", 0x92, 0xF0000, 0x10000)]);
+    let s = fm1_session(image.clone(), "resource-refused");
+    let data = [0xA5; 0x2000];
+    for (at, why) in [(0xEA100, "not on a sector"), (0xA9000, "in no declared region"), (0x10000, "over the firmware"),
+                      (0xEF000, "across two regions"), (0xFE000, "over the unit's key and MAC"),
+                      (0x0, "no address: only its loader knows")] {
+        let raw = package_with("FM-1_016", &image[..0xA9000], &[(RESOURCE_TYPE, at, "res.bin", &data)]);
+        let p = s.plan_firmware(&raw).unwrap();
+        assert!(p.warnings.iter().any(|w| w.contains("res.bin is not written")), "{why}: {:?}", p.warnings);
+        assert_eq!(p.allowed, vec![(BOOT_AREA, 0xA9000)], "{why}");
+        assert_eq!(p.target[0xA9000..], s.flash[0xA9000..], "{why}");
+    }
+}
+
+#[test]
+fn damaged_package_resource_is_refused() {
+    let flash = fm1_016_image();
+    let mut raw = package_with("FM-1_016", &flash[..0xA9000], &[(RESOURCE_TYPE, 0xEA000, "res.bin", &[7; 0x1000])]);
+    assert_eq!(Package::parse(&raw).unwrap().resources.len(), 1);
+    *raw.last_mut().unwrap() ^= 1;
+    assert!(Package::parse(&raw).is_err_and(|e| e.0.contains("res.bin CRC")));
 }
 
 #[test]

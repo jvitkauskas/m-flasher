@@ -119,6 +119,11 @@ conversion is needed. FM-1 **016** is supported, including its DX7 data file
 and new settings and sequencer layout. An install writes the package's flash
 image and nothing else: settings, Bluetooth pairings, presets and sequences stay
 as they are, as with M-VAVE's updater and the custom firmwares' own installers.
+A package can also carry resources, data its firmware reads in place
+(wavetables, factory sounds). One that names its flash address, inside a region
+the firmware declares and clear of the unit's own data, is written there too,
+as Shrub's are; the plan lists it. One that doesn't is left to the firmware's own
+installer, and the plan warns.
 Custom firmwares keep data in places of their own, some of it inside what stock
 firmware declares as its settings area, so there is no erasing that would be
 right for all of them. When switching between 015 and 016, or between firmwares
