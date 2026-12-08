@@ -463,6 +463,23 @@ pub struct Package {
     #[allow(dead_code)] // the other files (ota.bin, USR, ...): not used yet
     pub files: BTreeMap<String, (u16, u16, Vec<u8>)>,
     pub flash: Vec<u8>,
+    /// The package's resource entries (type 101), checked against their CRCs.
+    pub resources: Vec<Resource>,
+}
+
+/// UFW entry type of a resource: data a firmware reads in place (Shrub's wavetables,
+/// Melodee's factory sounds), which its own loader writes in an update.
+pub const RESOURCE_TYPE: u16 = 101;
+
+/// A resource entry. fm1-base's loader (Shrub, LOOM-8, Polly) writes it where the
+/// entry's word at 0x14 says ("flashing UFW type 101 resource entries at the
+/// address in header byte 0x14", #78), whole sectors; Melodee's has 0 there: its
+/// loader knows.
+pub struct Resource {
+    pub name: String,
+    /// Where in flash, if the entry says.
+    pub addr: Option<usize>,
+    pub data: Vec<u8>,
 }
 
 impl Package {
@@ -504,13 +521,29 @@ impl Package {
             return err("damaged firmware package (file list CRC)");
         }
         let mut files = BTreeMap::new();
+        let mut resources = vec![];
         for i in 0..count {
             let e = enc(&list[i * 0x50..(i + 1) * 0x50], 0xFFFF);
             let (typ, dcrc, off, size) = (u16le(&e, 0), u16le(&e, 4), u32le(&e, 8) as usize, u32le(&e, 12) as usize);
-            if off + size > image.len() {
+            if off.checked_add(size).is_none_or(|end| end > image.len()) {
                 return err("damaged firmware package (file outside the image)");
             }
-            files.insert(cstr(&e[0x40..]), (typ, dcrc, image[off..off + size].to_vec()));
+            let data = image[off..off + size].to_vec();
+            if typ == RESOURCE_TYPE {
+                // shown in plans and on the terminal: printable only
+                let name: String = cstr(&e[0x40..]).chars().map(|c| if c.is_ascii_graphic() { c } else { '?' }).collect();
+                let name = if name.is_empty() { "resource".into() } else { name };
+                if crc16(&data) != dcrc {
+                    return err(format!("damaged firmware package ({name} CRC)"));
+                }
+                let addr = u32le(&e, 0x14) as usize;
+                resources.push(Resource { name, addr: (addr != 0).then_some(addr), data: data.clone() });
+            }
+            // another file named flash.bin doesn't take the flash image's place
+            let name = cstr(&e[0x40..]);
+            if typ == 0 || !files.contains_key(&name) {
+                files.insert(name, (typ, dcrc, data));
+            }
         }
         let flash = match files.get("flash.bin") {
             Some((0, dcrc, data)) => {
@@ -524,7 +557,7 @@ impl Package {
         if flash.len() <= BOOT_AREA || flash.len() % SECTOR != 0 {
             return err(format!("unexpected flash image size {}", flash.len()));
         }
-        Ok(Package { identity, files, flash })
+        Ok(Package { identity, files, flash, resources })
     }
 
     /// "FM-1", "SMK-37 Pro", ... (the identity without its version).

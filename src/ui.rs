@@ -1584,6 +1584,7 @@ pub struct WindowError {
     /// Windows: the graphics driver's Direct3D 12 error, when WARP was tried after it.
     pub driver: Option<String>,
     /// Windows: whether WARP was used, after the driver's failed or chosen.
+    #[cfg_attr(not(windows), allow(dead_code))]
     pub software: bool,
 }
 

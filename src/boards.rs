@@ -82,6 +82,20 @@ pub fn flash_tested(id: u32) -> bool {
 }
 
 const SMK_TRIM_MARKER: (usize, &[u8]) = (0xC1224, b"trimdat\0");
+
+/// The flash ranges with this unit's factory data: its board's, and an SMK-37
+/// calibration wherever it is found, so that a unit set to the wrong model
+/// keeps it too.
+pub fn factory_ranges(flash: &[u8], board: &Board) -> Vec<(usize, usize)> {
+    let mut v = board.factory.to_vec();
+    let (at, marker) = SMK_TRIM_MARKER;
+    let sector = (at & !0xFFF, (at & !0xFFF) + 0x1000);
+    if flash.get(at..at + marker.len()) == Some(marker) && !v.contains(&sector) {
+        v.push(sector);
+    }
+    v
+}
+
 const GUARD_COPY: (usize, &[u8]) = (0xFF000, b"TRIMCOPY"); // our bootloader's copy of the calibration
 
 #[derive(Debug, Clone, Copy, PartialEq)]
