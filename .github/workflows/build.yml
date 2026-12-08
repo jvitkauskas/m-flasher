@@ -232,11 +232,13 @@ jobs:
           v=$(sed -n 's/^version = "\(.*\)"/\1/p' Cargo.toml | head -1)
           macos/package.sh m-flasher "$v" dist
           mv dist/M-Flasher-$v-macos.dmg M-Flasher-macos.dmg
-      - name: Remove the keychain and the notary key
-        if: always() && steps.signing.outputs.keychain
+      - name: Remove the keychain and the credentials
+        # also after a setup that failed halfway
+        if: always()
         run: |
-          security delete-keychain "${{ steps.signing.outputs.keychain }}"
-          rm -f "$RUNNER_TEMP/notary.p8"
+          keychain=$RUNNER_TEMP/signing.keychain-db
+          if [ -e "$keychain" ]; then security delete-keychain "$keychain" || true; fi
+          rm -f "$RUNNER_TEMP/certificate.p12" "$RUNNER_TEMP/notary.p8"
       - uses: actions/upload-artifact@v7
         with:
           name: M-Flasher-macos
