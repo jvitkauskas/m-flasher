@@ -26,6 +26,9 @@ pub struct Device {
     tag: u32,
     /// Linux: the disk driver was detached from the interface.
     detached: bool,
+    /// macOS: keep the lock until the USB handle above has closed.
+    #[cfg(target_os = "macos")]
+    _lock: std::fs::File,
 }
 
 fn failed(what: &str, e: rusb::Error) -> ScsiError {
@@ -82,9 +85,40 @@ fn find(path: &str) -> Result<(rusb::Device<GlobalContext>, u8, u8, u8, usize), 
     Err(ScsiError::Failed(format!("{path}: no USB mass-storage interface")))
 }
 
+#[cfg(target_os = "macos")]
+fn lock_unit(dev: &rusb::Device<GlobalContext>) -> Result<std::fs::File, ScsiError> {
+    use std::fs::OpenOptions;
+    use std::os::fd::AsRawFd;
+    use std::os::unix::fs::OpenOptionsExt;
+
+    // Capturing the device can re-enumerate it. Key the lock by the I/O
+    // registry's physical location ID, which survives USB address changes.
+    let location = super::macos::usb_location(dev.bus_number(), dev.address())
+        .ok_or_else(|| ScsiError::Failed("cannot locate the unit's USB port".into()))?;
+    let path = format!("/var/run/m-flasher-usb-{location:08x}.lock");
+    // Keep the file in place so all contenders lock the same inode.
+    let file = OpenOptions::new().write(true).create(true).truncate(false)
+        .mode(0o600).custom_flags(libc::O_NOFOLLOW).open(&path)
+        .map_err(|e| ScsiError::Failed(format!("cannot open {path}: {e}")))?;
+    // SAFETY: file owns a valid descriptor and keeps it open after flock.
+    if unsafe { libc::flock(file.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) } == 0 {
+        return Ok(file);
+    }
+    let e = std::io::Error::last_os_error();
+    if e.kind() == std::io::ErrorKind::WouldBlock {
+        Err(ScsiError::InUse)
+    } else {
+        Err(ScsiError::Failed(format!("cannot lock {path}: {e}")))
+    }
+}
+
 impl Device {
     pub fn open(path: &str) -> Result<Device, ScsiError> {
         let (dev, iface, ep_in, ep_out, in_packet) = find(path)?;
+        // Both the root helper and direct root CLI come through here. Acquire
+        // the lock before a claim can trigger capture of the whole device.
+        #[cfg(target_os = "macos")]
+        let lock = lock_unit(&dev)?;
         let handle = dev.open().map_err(|e| match e {
             rusb::Error::Access => needs_root(e),
             e => failed("cannot open the unit", e),
@@ -117,7 +151,9 @@ impl Device {
             }
         }
         claimed.map_err(|e| match e {
-            rusb::Error::Access | rusb::Error::Busy => needs_root(e),
+            #[cfg(target_os = "linux")]
+            rusb::Error::Busy => ScsiError::InUse,
+            rusb::Error::Access => needs_root(e),
             e if cfg!(target_os = "macos") => ScsiError::Failed(format!(
                 "macOS did not let M-Flasher use the unit ({e}). It asks once to allow access to files on \
                  a removable volume: if that was refused, allow it in System Settings > Privacy & Security \
@@ -132,7 +168,11 @@ impl Device {
             use std::hash::{BuildHasher, Hasher};
             std::collections::hash_map::RandomState::new().build_hasher().finish() as u32
         };
-        let mut d = Device { handle, iface, ep_in, ep_out, in_packet, tag, detached };
+        let mut d = Device {
+            handle, iface, ep_in, ep_out, in_packet, tag, detached,
+            #[cfg(target_os = "macos")]
+            _lock: lock,
+        };
         d.drain();
         Ok(d)
     }

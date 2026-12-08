@@ -9,7 +9,7 @@
 //!           --restart (restore, firmware, bootloader: start the unit afterwards)
 //! ```
 
-use crate::jl::Connection;
+use crate::jl::{Connection, Flash};
 use crate::ops::{Error, Plan, Session, board_from_key};
 use crate::scsi::{Device, ScsiError, find_devices};
 use std::io::Write;
@@ -139,14 +139,14 @@ fn download_mode(port: Option<String>) -> Result<(), Error> {
 /// Leave download mode: the unit at `path` resets and boots its application.
 /// Waits for it to leave USB, then up to 60 s for it on USB MIDI: the SMK-37's
 /// stock firmware takes about half a minute to settle on USB.
-fn restart(path: &str) -> Result<(), Error> {
-    let mut c = Connection::open(path, Device::open(path)?)?;
+fn restart(mut c: Connection<Device>) -> Result<(), Error> {
+    let path = c.path().to_string();
     let addr = c.restart()?;
     drop(c);
     println!("Sent the restart (a 34-byte program at 0x{addr:08X}); waiting for the unit to reset");
     let gone = (0..20).any(|_| {
         std::thread::sleep(std::time::Duration::from_millis(250));
-        !find_devices().iter().any(|(p, _)| p == path)
+        !find_devices().iter().any(|(p, _)| p == &path)
     });
     if !gone {
         return Err(Error::Refused(format!("{path} is still in download mode: the unit did not reset")));
@@ -278,6 +278,7 @@ pub fn run(args: Vec<String>) -> i32 {
         Err(e) => {
             eprintln!("{}", match &e {
                 Error::Refused(s) => format!("Refused: {s}"),
+                Error::Usb(ScsiError::InUse) => format!("Refused: {e}"),
                 other => other.to_string(),
             });
             1
@@ -369,7 +370,7 @@ fn main(args: Vec<String>) -> Result<(), Error> {
         }
         let path = pick_device(device)?;
         println!("Connecting to {path}");
-        return restart(&path);
+        return restart(Connection::open(&path, Device::open(&path)?)?);
     }
     if !matches!(cmd.as_str(), "info" | "backup" | "restore" | "firmware" | "bootloader" | "run-ram") {
         return Err(Error::Refused(USAGE.into()));
@@ -393,7 +394,7 @@ fn main(args: Vec<String>) -> Result<(), Error> {
     }
     let conn = Connection::start(&path, Device::open(&path)?, &mut log)?;
     let mut s = Session::open(conn, backup_dir, &mut log, &mut progress)?;
-    let (retried, last) = crate::jl::Flash::retries(&s.dev);
+    let (retried, last) = s.dev.retries();
     if retried > 0 {
         log(format!("{retried} USB transfers had to be sent again (last: {last}): check the cable and port"));
     }
@@ -428,8 +429,7 @@ fn main(args: Vec<String>) -> Result<(), Error> {
         },
     };
     if confirm_and_apply(&mut s, &plan, yes)? && then_restart {
-        drop(s);
-        return restart(&path);
+        return restart(s.dev);
     }
     Ok(())
 }

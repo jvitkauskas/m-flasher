@@ -35,6 +35,7 @@ const OK: u8 = 0;
 const FAILED: u8 = 1;
 const NEEDS_ADMIN: u8 = 2;
 const REFUSED: u8 = 3;
+const IN_USE: u8 = 4;
 
 fn is_root() -> bool {
     // SAFETY: a plain libc call without arguments
@@ -137,6 +138,7 @@ fn ask(request: &[u8], start: bool) -> Result<Vec<u8>, ScsiError> {
     }
     match helper.as_mut().unwrap().call(request) {
         Ok((OK, payload)) => Ok(payload),
+        Ok((IN_USE, _)) => Err(ScsiError::InUse),
         Ok((NEEDS_ADMIN, m)) => Err(ScsiError::NeedsAdmin(String::from_utf8_lossy(&m).into())),
         Ok((REFUSED, m)) => Err(ScsiError::Refused(String::from_utf8_lossy(&m).into())),
         Ok((_, m)) => Err(ScsiError::Failed(String::from_utf8_lossy(&m).into())),
@@ -223,9 +225,22 @@ pub fn find_devices() -> Vec<(String, String)> {
     registry_units()
 }
 
-/// The units in the I/O registry, by vendor and product ID, named as libusb
-/// names them (bus: locationID >> 24, then the USB address).
+/// The units in the I/O registry, named as libusb names them.
 fn registry_units() -> Vec<(String, String)> {
+    registry_devices().into_iter().map(|(location, address)| {
+        let bus = location >> 24;
+        (format!("usb:{bus}-{address}"), format!("WL82 UBOOT1.00 (USB bus {bus}, device {address})"))
+    }).collect()
+}
+
+/// The physical USB location stays the same if a capture changes the address.
+pub(super) fn usb_location(bus: u8, address: u8) -> Option<u32> {
+    registry_devices().into_iter()
+        .find(|&(location, addr)| location >> 24 == u32::from(bus) && addr == address)
+        .map(|(location, _)| location)
+}
+
+fn registry_devices() -> Vec<(u32, u8)> {
     let mut out = vec![];
     // SAFETY: IOKit and CoreFoundation calls; every object obtained is released.
     unsafe {
@@ -252,8 +267,7 @@ fn registry_units() -> Vec<(String, String)> {
             }
             if number(service, c"idVendor") == Some(usb::VID as i64) && number(service, c"idProduct") == Some(usb::PID as i64) {
                 if let (Some(location), Some(address)) = (number(service, c"locationID"), number(service, c"USB Address")) {
-                    let bus = (location >> 24) & 0xff;
-                    out.push((format!("usb:{bus}-{address}"), format!("WL82 UBOOT1.00 (USB bus {bus}, device {address})")));
+                    out.push((location as u32, address as u8));
                 }
             }
             IOObjectRelease(service);
@@ -301,6 +315,7 @@ pub fn usb_helper() -> i32 {
         };
         let (status, payload) = match answer {
             Ok(p) => (OK, p),
+            Err(ScsiError::InUse) => (IN_USE, vec![]),
             Err(ScsiError::NeedsAdmin(m)) => (NEEDS_ADMIN, m.into_bytes()),
             Err(ScsiError::Failed(m)) => (FAILED, m.into_bytes()),
             Err(ScsiError::Refused(m)) => (REFUSED, m.into_bytes()),

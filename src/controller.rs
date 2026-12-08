@@ -22,6 +22,7 @@ type Unit = Session<Connection<Device>>;
 pub enum Phase {
     Waiting,
     Connecting,
+    InUse,
     Ready,
     Working,
     Done,
@@ -366,8 +367,17 @@ impl Controller {
                 }
                 self.check_sg_driver(connected.is_none() && devs.is_empty());
                 let multiple = connected.is_none() && devs.len() > 1;
-                if self.shared.lock().unwrap().multiple != multiple {
-                    self.with(|s| s.multiple = multiple);
+                let st = self.shared.lock().unwrap();
+                let clear_in_use = st.phase == Phase::InUse && devs.len() != 1;
+                let changed = st.multiple != multiple || clear_in_use;
+                drop(st);
+                if changed {
+                    self.with(|s| {
+                        s.multiple = multiple;
+                        if clear_in_use {
+                            s.phase = Phase::Waiting;
+                        }
+                    });
                 }
                 let midi = match (&connected, devs.is_empty()) {
                     (None, true) => crate::midi::find_units().into_iter().next().map(|u| u.name),
@@ -496,6 +506,16 @@ impl Controller {
     fn connect(&self, path: String) {
         self.work("connecting", move |c| {
             let r = c.connect_now(&path);
+            if matches!(r, Err(Error::Usb(ScsiError::InUse))) {
+                c.with(|s| {
+                    s.phase = Phase::InUse;
+                    s.stage[0] = Stage::Idle;
+                    if s.alert.as_ref().is_some_and(|(_, t)| t.starts_with("USB error during connecting")) {
+                        s.alert = None;
+                    }
+                });
+                return Ok(());
+            }
             let mut f = c.failures.lock().unwrap();
             match &r {
                 Ok(()) => *f = (String::new(), 0),
@@ -514,6 +534,13 @@ impl Controller {
     fn connect_now(&self, path: &str) -> Result<(), Error> {
         let c = self;
         let path = path.to_string();
+        let dev = Device::open(&path).inspect_err(|e| {
+            // Retry a busy unit on the next scan. Other errors may have come
+            // from an elevation prompt that should only appear once per unit.
+            if !matches!(e, ScsiError::InUse) && (cfg!(windows) || matches!(e, ScsiError::NeedsAdmin(_))) {
+                *c.declined.lock().unwrap() = Some(path.clone());
+            }
+        })?;
         c.with(|s| {
             s.phase = Phase::Connecting;
             s.stage = [Stage::Active, Stage::Idle, Stage::Idle, Stage::Idle];
@@ -522,13 +549,6 @@ impl Controller {
         });
         c.log(format!("Unit found in download mode: {path}"));
         let mut log = |m: String| c.log(m);
-        let dev = Device::open(&path).inspect_err(|e| {
-            // Windows: any failure may have come after the system's dialog
-            // (the helper not starting), which every scan would show again
-            if cfg!(windows) || matches!(e, ScsiError::NeedsAdmin(_)) {
-                *c.declined.lock().unwrap() = Some(path.clone());
-            }
-        })?;
         // an earlier failure to connect (rights refused, say) is over now
         c.with(|s| {
             if s.alert.as_ref().is_some_and(|(_, t)| t.starts_with("USB error during connecting")) {

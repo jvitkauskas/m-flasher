@@ -22,6 +22,8 @@ const TIMEOUT_S: u32 = 10;
 
 #[derive(Debug, Clone)]
 pub enum ScsiError {
+    /// Another program has the unit open.
+    InUse,
     /// No permission to open the device (Linux: udev rule or root; Windows: administrator).
     NeedsAdmin(String),
     /// The transfer went wrong: sending it again may work.
@@ -34,6 +36,7 @@ pub enum ScsiError {
 impl fmt::Display for ScsiError {
     fn fmt(&self, f: &mut fmt::Formatter) -> fmt::Result {
         match self {
+            ScsiError::InUse => f.write_str("the unit is in use by another program"),
             ScsiError::NeedsAdmin(s) | ScsiError::Failed(s) | ScsiError::Refused(s) => f.write_str(s),
         }
     }
@@ -75,6 +78,7 @@ mod imp {
     use super::*;
     use std::fs::{File, OpenOptions};
     use std::os::fd::AsRawFd;
+    use std::os::unix::fs::OpenOptionsExt;
 
     #[repr(C)]
     struct SgIoHdr {
@@ -110,8 +114,10 @@ mod imp {
 
     impl Device {
         pub fn open(path: &str) -> Result<Device, ScsiError> {
-            match OpenOptions::new().read(true).write(true).open(path) {
+            // Fail immediately if another process has the unit open. SG_IO still waits for completion.
+            match OpenOptions::new().read(true).write(true).custom_flags(libc::O_EXCL | libc::O_NONBLOCK).open(path) {
                 Ok(file) => Ok(Device { file }),
+                Err(e) if e.raw_os_error() == Some(libc::EBUSY) => Err(ScsiError::InUse),
                 Err(e) if e.kind() == std::io::ErrorKind::PermissionDenied => Err(ScsiError::NeedsAdmin(format!(
                     "no permission to open {path}: install the udev rule and reconnect the unit (see README.txt), or run as root"
                 ))),
@@ -197,7 +203,10 @@ mod imp {
         SP_DEVICE_INTERFACE_DATA, SP_DEVICE_INTERFACE_DETAIL_DATA_W, SP_DEVINFO_DATA, SetupDiDestroyDeviceInfoList,
         SetupDiEnumDeviceInterfaces, SetupDiGetClassDevsW, SetupDiGetDeviceInterfaceDetailW,
     };
-    use windows_sys::Win32::Foundation::{CloseHandle, ERROR_ACCESS_DENIED, GENERIC_READ, GENERIC_WRITE, GetLastError, HANDLE, INVALID_HANDLE_VALUE};
+    use windows_sys::Win32::Foundation::{
+        CloseHandle, ERROR_ACCESS_DENIED, ERROR_SHARING_VIOLATION, GENERIC_READ, GENERIC_WRITE,
+        GetLastError, HANDLE, INVALID_HANDLE_VALUE,
+    };
     use windows_sys::Win32::Storage::FileSystem::{CreateFileW, FILE_SHARE_READ, FILE_SHARE_WRITE, OPEN_EXISTING};
     use windows_sys::Win32::System::IO::DeviceIoControl;
     use windows_sys::Win32::System::Ioctl::{GUID_DEVINTERFACE_DISK, IOCTL_STORAGE_GET_DEVICE_NUMBER, STORAGE_DEVICE_NUMBER};
@@ -232,15 +241,18 @@ mod imp {
         s.encode_utf16().chain(std::iter::once(0)).collect()
     }
 
-    fn open_raw(path: &str, access: u32) -> Result<HANDLE, ScsiError> {
+    fn open_raw(path: &str, access: u32, share: u32) -> Result<HANDLE, ScsiError> {
         let w = wide(path);
         // SAFETY: w is a valid NUL-terminated string.
         let h = unsafe {
-            CreateFileW(w.as_ptr(), access, FILE_SHARE_READ | FILE_SHARE_WRITE, std::ptr::null(), OPEN_EXISTING, 0, std::ptr::null_mut())
+            CreateFileW(w.as_ptr(), access, share, std::ptr::null(), OPEN_EXISTING, 0, std::ptr::null_mut())
         };
         if h == INVALID_HANDLE_VALUE {
             // SAFETY: plain FFI call.
             let e = unsafe { GetLastError() };
+            if e == ERROR_SHARING_VIOLATION {
+                return Err(ScsiError::InUse);
+            }
             if e == ERROR_ACCESS_DENIED {
                 return Err(ScsiError::NeedsAdmin(format!("access to {path} denied: it needs administrator rights")));
             }
@@ -261,7 +273,7 @@ mod imp {
 
     impl Disk {
         pub fn open(path: &str) -> Result<Disk, ScsiError> {
-            Ok(Disk { h: open_raw(path, GENERIC_READ | GENERIC_WRITE)?, last_error: 0 })
+            Ok(Disk { h: open_raw(path, GENERIC_READ | GENERIC_WRITE, FILE_SHARE_READ)?, last_error: 0 })
         }
 
         /// Whether Windows refuses this process the unit's commands. Opening
@@ -339,8 +351,7 @@ mod imp {
     }
 
     impl Device {
-        /// The app tries again only once the unit is reconnected (it may have
-        /// asked for administrator rights already), which the error says.
+        /// If direct access needs elevation, the helper opens the same disk.
         pub fn open(path: &str) -> Result<Device, ScsiError> {
             let r = match Disk::open(path) {
                 Err(ScsiError::NeedsAdmin(_)) => super::helper::open(path).map(|_| Device::Helper),
@@ -382,7 +393,7 @@ mod imp {
     /// (vendor, product) from the storage driver: no SCSI command, no
     /// administrator rights.
     fn query_ids(path: &str) -> Option<(String, String)> {
-        let h = open_raw(path, 0).ok()?;
+        let h = open_raw(path, 0, FILE_SHARE_READ | FILE_SHARE_WRITE).ok()?;
         let query = [0u8; 12]; // StorageDeviceProperty, PropertyStandardQuery
         let mut out = vec![0u8; 1024];
         let mut got = 0u32;
@@ -410,7 +421,7 @@ mod imp {
 
     /// The disk's number N, for \\.\PhysicalDriveN.
     fn disk_number(path: &str) -> Option<u32> {
-        let h = open_raw(path, 0).ok()?;
+        let h = open_raw(path, 0, FILE_SHARE_READ | FILE_SHARE_WRITE).ok()?;
         let mut n = STORAGE_DEVICE_NUMBER::default();
         let mut got = 0u32;
         // SAFETY: n is valid for the call.
