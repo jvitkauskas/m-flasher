@@ -1576,10 +1576,17 @@ pub fn run() -> eframe::Result {
     eframe::run_native("M-Flasher", options, Box::new(|cc| Ok(Box::new(App::new(cc)))))
 }
 
+/// Set (to anything): the window is drawn with WARP, Windows' own software
+/// Direct3D 12, not the graphics driver's. M-Flasher restarts itself with it
+/// when the driver's fails to open the window (#71: "Parent device is lost").
+#[cfg(windows)]
+pub const SOFTWARE_DRAWING: &str = "MFLASHER_SOFTWARE_DRAWING";
+
 /// Windows: Direct3D 12 (the only backend built in); on a laptop with two
-/// GPUs, the integrated one, which drives the display (a panel needs no more);
-/// and Windows' own shader compiler, so that no dxcompiler.dll is looked for.
-/// The WGPU_* environment variables still override each.
+/// GPUs, the integrated one, which drives the display (a panel needs no more),
+/// or WARP with SOFTWARE_DRAWING; and Windows' own shader compiler, so that no
+/// dxcompiler.dll is looked for. The WGPU_* environment variables still override
+/// each.
 #[cfg(windows)]
 fn wgpu_options() -> eframe::egui_wgpu::WgpuConfiguration {
     use eframe::egui_wgpu::{WgpuConfiguration, WgpuSetup, WgpuSetupCreateNew};
@@ -1589,6 +1596,13 @@ fn wgpu_options() -> eframe::egui_wgpu::WgpuConfiguration {
     setup.instance_descriptor.backend_options.dx12.shader_compiler =
         wgpu::Dx12Compiler::from_env().unwrap_or(wgpu::Dx12Compiler::Fxc);
     setup.power_preference = wgpu::PowerPreference::from_env().unwrap_or(wgpu::PowerPreference::LowPower);
+    if std::env::var_os(SOFTWARE_DRAWING).is_some() {
+        // every Windows 10 and 11 has it, listed as a CPU adapter
+        setup.native_adapter_selector = Some(std::sync::Arc::new(|adapters: &[wgpu::Adapter], _: Option<&wgpu::Surface<'_>>| {
+            adapters.iter().find(|a| a.get_info().device_type == wgpu::DeviceType::Cpu).cloned()
+                .ok_or_else(|| "Windows' software Direct3D 12 (WARP) was not found".to_string())
+        }));
+    }
     WgpuConfiguration { wgpu_setup: WgpuSetup::CreateNew(setup), ..Default::default() }
 }
 

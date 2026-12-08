@@ -48,9 +48,25 @@ fn main() {
     if let Err(e) = ui::run() {
         eprintln!("cannot open the window: {e}");
         #[cfg(windows)]
+        if matches!(e, eframe::Error::Wgpu(_)) && software_drawing_instead() {
+            std::process::exit(0);
+        }
+        #[cfg(windows)]
         window_error(&e.to_string());
         std::process::exit(1);
     }
+}
+
+/// The graphics driver's Direct3D 12 failed: start M-Flasher again, drawing with
+/// Windows' own software Direct3D 12 (WARP). A second start is needed, as the
+/// window library can't be started twice in one process. Whether it was started.
+#[cfg(windows)]
+fn software_drawing_instead() -> bool {
+    if std::env::var_os(ui::SOFTWARE_DRAWING).is_some() {
+        return false;
+    }
+    let Ok(exe) = std::env::current_exe() else { return false };
+    std::process::Command::new(exe).env(ui::SOFTWARE_DRAWING, "1").spawn().is_ok()
 }
 
 /// A windows-subsystem app has no console to print to: without this, it just
@@ -60,8 +76,13 @@ fn main() {
 fn window_error(error: &str) {
     use windows_sys::Win32::UI::WindowsAndMessaging::{MB_ICONERROR, MB_OK, MessageBoxW};
     let wide = |s: &str| s.encode_utf16().chain(std::iter::once(0)).collect::<Vec<u16>>();
+    let software = if std::env::var_os(ui::SOFTWARE_DRAWING).is_some() {
+        " Windows' own software Direct3D 12 (WARP) failed too."
+    } else {
+        ""
+    };
     let text = format!(
-        "Cannot open the window: {error}\n\nIt is drawn with Direct3D 12, which Windows 10 and 11 provide even without a graphics driver that has it.\n\nThe command line works without it: M-Flasher --help"
+        "Cannot open the window: {error}\n\nIt is drawn with Direct3D 12, which Windows 10 and 11 provide even without a graphics driver that has it.{software}\n\nThe command line works without it: M-Flasher --help"
     );
     // SAFETY: both are valid NUL-terminated strings; no owner window
     unsafe { MessageBoxW(std::ptr::null_mut(), wide(&text).as_ptr(), wide("M-Flasher").as_ptr(), MB_ICONERROR | MB_OK) };
