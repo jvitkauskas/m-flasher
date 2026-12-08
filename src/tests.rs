@@ -239,6 +239,24 @@ fn fm1_session(flash: Vec<u8>, name: &str) -> Session<FakeFlash> {
 }
 
 #[test]
+fn smk37_markers_outweigh_the_firmware_layout() {
+    // Shrub's SMK-37 build declares the FM-1's layout: the unit stays an SMK-37
+    let mut flash = need!("smk37-stock.bin");
+    let fm1_layout = image_016_with(b"SMK-37 Elite_901\0", 0x93000, &[("USR", 0x92, 0xEA000, 0x12000)]);
+    flash[BOOT_AREA..BOOT_AREA + 0x1C0].copy_from_slice(&fm1_layout[BOOT_AREA..BOOT_AREA + 0x1C0]);
+    let a = Analysis::new(&flash, Some(SMK37.flash_id), CHIP_KEY);
+    assert!(a.evidence.iter().any(|e| e.2.contains("FM-1 flash layout")), "{:?}", a.evidence);
+    assert_eq!(a.board, Some(&SMK37));
+    assert!(a.certain, "{:?}", a.evidence);
+    assert!(Analysis::new(&flash, None, CHIP_KEY).certain);
+    assert!(Analysis::new(&flash, Some(0xB36014), CHIP_KEY).certain, "the newer chip is in both models");
+    // a flash chip only the FM-1 has is hardware against it: asked
+    let a = Analysis::new(&flash, Some(FM1.flash_id), CHIP_KEY);
+    assert_eq!(a.board, Some(&SMK37));
+    assert!(!a.certain);
+}
+
+#[test]
 fn minifm_is_identified_as_an_fm1() {
     let flash = image_016(b"MiniFM_016\0");
     let a = Analysis::new(&flash, Some(FM1.flash_id), CHIP_KEY);

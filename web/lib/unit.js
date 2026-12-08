@@ -87,8 +87,11 @@ export function analyse(flash, flashId, key) {
   let board = null;
   let certain = false;
   if (strong.length === 1) {
+    // what the unit carries decides; the firmware's layout doesn't outweigh it, only a flash chip
+    // never seen in this model does (as src/boards.rs)
     board = BOARDS.find((b) => b.key === strong[0]);
-    certain = weak.every((k) => k === strong[0]);
+    const chip = flashId == null ? [] : BOARDS.filter((b) => flashId === b.flashId || b.otherFlash.includes(flashId));
+    certain = !chip.length || chip.some((b) => b.key === strong[0]);
   } else if (!strong.length && weak.length === 1) {
     board = BOARDS.find((b) => b.key === weak[0]);
     certain = evidence.filter((e) => e[0].key === weak[0]).length >= 2;

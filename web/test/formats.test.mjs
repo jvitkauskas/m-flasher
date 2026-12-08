@@ -97,6 +97,19 @@ test("installing firmware writes only the package", { skip: !need("fm1-015.fwsc"
   assert.ok(plan.sectors.every((a) => a >= f.BOOT_AREA && a < 0x93000));
 });
 
+test("the SMK-37's markers outweigh a firmware with the FM-1's layout", { skip: !(need("smk37-stock.bin") && need("fm1-015.fwsc")) && "no test data" }, () => {
+  // Shrub's SMK-37 build declares the FM-1's layout: the unit stays an SMK-37
+  const flash = need("smk37-stock.bin");
+  flash.set(f.packageFlash(f.parsePackage(need("fm1-015.fwsc"))).subarray(0x4000, 0x4200), 0x4000);
+  const a = analyse(flash, SMK37.flashId, CHIP_KEY);
+  assert.ok(a.evidence.some((e) => e[2].includes("FM-1 flash layout")));
+  assert.equal(a.board, SMK37);
+  assert.ok(a.certain);
+  assert.ok(analyse(flash, null, CHIP_KEY).certain);
+  // a flash chip only the FM-1 has is hardware against it: asked
+  assert.ok(!analyse(flash, FM1.flashId, CHIP_KEY).certain);
+});
+
 test("only firmware with its own updater is kept from the update route", () => {
   for (const id of ["SMK-37_930", "ota-SMK-37_930", "SMK-37_901"]) assert.ok(hasOwnUpdater(id), id);
   for (const id of ["SMK-37 Pro_016", "SMK-37 Pro_900", "SMK-37 Elite_920", "SMK-37+VA_102", "FM-1_918", "ota-SMK-37 Pro_900", null]) assert.ok(!hasOwnUpdater(id), id);
