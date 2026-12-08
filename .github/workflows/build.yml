@@ -181,9 +181,12 @@ jobs:
       - name: Build for Apple silicon and Intel
         run: |
           cargo build --release --target aarch64-apple-darwin
-          cargo build --release --target x86_64-apple-darwin
+          # Intel Macs from High Sierra, as LSMinimumSystemVersion in macos/package.sh
+          MACOSX_DEPLOYMENT_TARGET=10.13 cargo build --release --target x86_64-apple-darwin
           lipo -create -output m-flasher target/aarch64-apple-darwin/release/m-flasher target/x86_64-apple-darwin/release/m-flasher
           lipo -info m-flasher
+          vtool -arch x86_64 -show-build m-flasher
+          vtool -arch arm64 -show-build m-flasher
           otool -L m-flasher
       - uses: actions/setup-python@v7
         with:
