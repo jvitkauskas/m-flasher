@@ -199,6 +199,11 @@ jobs:
           MACOS_CERTIFICATE_PASSWORD: ${{ secrets.MACOS_CERTIFICATE_PASSWORD }}
           NOTARY_KEY: ${{ secrets.NOTARY_KEY }}
         run: |
+          # a release is never published unsigned: the app says it is signed
+          if [ -z "$MACOS_CERTIFICATE" ] && [[ "$GITHUB_REF" == refs/tags/* ]]; then
+            echo "::error::MACOS_CERTIFICATE is not set: a release must be signed and notarized"
+            exit 1
+          fi
           if [ -z "$MACOS_CERTIFICATE" ] || [ "$GITHUB_EVENT_NAME" != push ]; then
             echo "signing: ad-hoc, the app stays unsigned"
             exit 0
