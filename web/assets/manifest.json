@@ -14,5 +14,16 @@
     "fm1": "stage-fm1-listed.fwsc",
     "smk37-pro": "stage-smk37-pro-listed.fwsc",
     "smk37-elite": "stage-smk37-elite-listed.fwsc"
+  },
+  "sha256": {
+    "m-bootloader-fm1.fwsc": "7918dd5a7df215232884c4a6afcc32ea48f0779fc4198520f02ca89da0916ded",
+    "m-bootloader-smk37-elite.fwsc": "8e243565bb3e0366a73bd71d14f7e4a56bc7a751d4250e7d801380dc91e33a6a",
+    "m-bootloader-smk37-pro.fwsc": "0ad38b8381ff588fb70b86753ee8656f2e70eda0a7770bcb7831d6e8788fb22f",
+    "stage-fm1-listed.fwsc": "7a725a5972b0110bd041d25386a510c0d4a506ab647f86a2709bdbe9881393df",
+    "stage-fm1.fwsc": "b00d99269bc2e96a8b50b7e12ceb4cd559b8e6caec46c26d1f8a3f657bbaee07",
+    "stage-smk37-elite-listed.fwsc": "357a585792234fc9dd57ad1237fe5b7b0e0fe2554dabb8cc8ad614f3829a12d4",
+    "stage-smk37-elite.fwsc": "7afc8930b9cd40350876d6bbbb5003125a2d07cb5fb86ba614dd4788e58c5830",
+    "stage-smk37-pro-listed.fwsc": "87b0ca770a0fe1fe2fcfbde4bcb9050ed0a26c71d8cdbfa7984b794bf0d51bb9",
+    "stage-smk37-pro.fwsc": "103fe3c99f81446e44fb4d71371d04f5751959707a9e9db748f454e0d956aae7"
   }
 }

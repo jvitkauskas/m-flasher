@@ -25,11 +25,24 @@ export async function loadManifest() {
   return manifest;
 }
 
+/** The SHA-256 of `bytes`, in hex. */
+export async function sha256(bytes) {
+  const digest = new Uint8Array(await crypto.subtle.digest("SHA-256", bytes));
+  return Array.from(digest, (b) => b.toString(16).padStart(2, "0")).join("");
+}
+
 export async function loadPackage(kind, variant) {
   const m = await loadManifest();
   const file = m[kind]?.[variant];
   if (!file) throw new Error(`this page has no ${kind} for ${variant}`);
   const response = await fetch(new URL(`../assets/${file}`, import.meta.url), { cache: "no-cache" });
   if (!response.ok) throw new Error(`this page is missing ${file}`);
-  return parsePackage(new Uint8Array(await response.arrayBuffer()));
+  const bytes = new Uint8Array(await response.arrayBuffer());
+  // the package is the one the manifest names: a page open while the site was updated has the old
+  // manifest (and shows its version) but would get the new packages
+  if (await sha256(bytes) !== m.sha256?.[file]) {
+    manifest = null;
+    throw new Error("this page was updated since it was opened: reload it, then try again. Nothing was sent to the unit");
+  }
+  return parsePackage(bytes);
 }

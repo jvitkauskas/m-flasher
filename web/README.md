@@ -18,6 +18,8 @@ Both answer the commands in [m-bootloader's specification](https://github.com/jv
 
 `lib/formats.js` and `lib/unit.js` follow M-Flasher's `src/formats.rs`, `src/boards.rs` and `src/ops.rs`.
 
+The packages in `assets/` are m-bootloader's release files: its M-UPGRADE installers and the helper (the stage). `assets/manifest.json` names them, gives their version and each one's SHA-256. The page sends a package only if it matches, so a page left open while the site is updated asks to be reloaded instead of installing a build other than the one it shows. When the packages change, update the hashes: the tests check them, and that the version is the one M-Flasher bundles in `data/`.
+
 ## What it won't do
 
 - Write the boot area or the key area from a backup, or the SMK-37's Bluetooth and calibration sectors. MIDI mode can't. m-bootloader is installed only through its own package, on firmware that accepts it.
