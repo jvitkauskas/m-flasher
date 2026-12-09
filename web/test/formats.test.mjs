@@ -4,7 +4,7 @@ import assert from "node:assert/strict";
 import { readFileSync, existsSync } from "node:fs";
 import { createHash } from "node:crypto";
 import * as f from "../lib/formats.js";
-import { hasOwnUpdater, variantOf } from "../lib/assets.js";
+import { hasOwnUpdater, loadPackage, sha256, variantOf } from "../lib/assets.js";
 import { CHIP_KEY, FM1, SMK37, analyse, flashText, planFirmware, planRestore } from "../lib/unit.js";
 
 const DATA = process.env.FLASHER_TEST_DATA ?? "";
@@ -232,6 +232,46 @@ test("on the SMK-37, nothing reaches what MIDI mode can't write", { skip: !need(
   const long = new Uint8Array(0xc1000).fill(0xff);
   long.set(pkgFlash);
   assert.throws(() => planFirmware(session(flash, SMK37), fwsc("SMK-37 Pro_016", long)), /MIDI mode can't write/);
+});
+
+test("the manifest names each package by its hash, and the bundled bootloader's version", async () => {
+  const dir = new URL("../assets/", import.meta.url);
+  const manifest = JSON.parse(readFileSync(new URL("manifest.json", dir), "utf8"));
+  const named = new Set(["stage", "bootloader", "stageListed"].flatMap((k) => Object.values(manifest[k])));
+  assert.deepEqual(new Set(Object.keys(manifest.sha256)), named);
+  for (const file of named) {
+    const bytes = new Uint8Array(readFileSync(new URL(file, dir)));
+    const hash = createHash("sha256").update(bytes).digest("hex");
+    assert.equal(manifest.sha256[file], hash, `${file}: update manifest.json's sha256`);
+    assert.equal(await sha256(bytes), hash);
+  }
+  // the page installs the same build M-Flasher bundles
+  for (const board of ["fm1", "smk37"]) {
+    const boot = readFileSync(new URL(`../../data/bootloader-${board}.boot`, import.meta.url));
+    assert.ok(boot.includes(Buffer.from(manifest.bootloaderVersion)), `data/bootloader-${board}.boot isn't ${manifest.bootloaderVersion}`);
+  }
+});
+
+test("a page opened before the site was updated sends nothing, and loads the new manifest next time", async () => {
+  const dir = new URL("../assets/", import.meta.url);
+  const current = JSON.parse(readFileSync(new URL("manifest.json", dir), "utf8"));
+  const stale = structuredClone(current);
+  stale.bootloaderVersion = "2.4-395e6cc";
+  stale.sha256["m-bootloader-fm1.fwsc"] = "0".repeat(64);
+  const real = globalThis.fetch;
+  let manifest = stale;
+  globalThis.fetch = async (url) => {
+    const name = new URL(url).pathname.split("/").pop();
+    const body = name === "manifest.json" ? JSON.stringify(manifest) : readFileSync(new URL(name, dir));
+    return new Response(body);
+  };
+  try {
+    await assert.rejects(loadPackage("bootloader", "fm1"), /updated since it was opened: reload it.*Nothing was sent/);
+    manifest = current;
+    assert.equal((await loadPackage("bootloader", "fm1")).identity, "FM-1_099");
+  } finally {
+    globalThis.fetch = real;
+  }
 });
 
 test("only firmware with its own updater is kept from the update route", () => {
