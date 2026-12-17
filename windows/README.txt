@@ -15,8 +15,9 @@ Pro / Elite, and install m-bootloader.
    - Felucca, SLOOP, Snoop37: hold OCT- and OCT+ for 5 s while it runs.
    When M-Flasher finds it, Windows asks to let M-Flasher make changes:
    it needs administrator rights to send the unit commands.
-3. Start with "Back up the whole flash". Backups go to
-   Documents\M-Flasher\backups.
+3. Choose "Back up the whole flash", then "Save full backup" to pick a
+   folder and filename. Keep the .bin and .json together. Automatic
+   backups go to Documents\M-Flasher\backups.
 
 If Direct3D 12 returns an error at startup, M-Flasher tries Windows' software
 renderer (WARP), then OpenGL. To use only WARP, set the environment

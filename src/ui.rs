@@ -437,7 +437,7 @@ fn prompt(s: &Shared) -> String {
             let verb = if s.stage[3] == Stage::Active { "VERIFYING" } else { "WRITING" };
             format!("{verb} 0x{:05X} · {n_done} / {total} · DO NOT SWITCH OFF", s.cur.unwrap_or(0))
         }
-        (Some(_), Phase::Done) if s.mode == Mode::Backup => format!("BACKUP SAVED · {}", s.backup_saved.clone().unwrap_or_default()),
+        (Some(_), Phase::Done) if s.mode == Mode::Backup => format!("BACKUP SAVED · {}", s.manual_backup_name().unwrap_or_default()),
         (Some(_), Phase::Done) => format!("DONE · {} SECTORS VERIFIED · SWITCH OFF AND ON", s.plan.as_ref().map(|p| p.count).unwrap_or(0)),
         (Some(_), _) => match &s.plan {
             None => "CHOOSE AN OPERATION BELOW".into(),
@@ -762,9 +762,9 @@ impl eframe::App for App {
             p.text(801.0, 674.0, Align2::CENTER_CENTER, button, "cond", 18.0, KEYINK, 1.6);
             response.clicked()
         };
-        let auto_line = match &st.backup_saved {
-            Some(n) => format!("AUTO BACKUP SAVED · {n}"),
-            None => "AUTO BACKUP BEFORE EVERY WRITE".into(),
+        let auto_line = match st.recovery_name.as_deref() {
+            Some(n) => format!("RECOVERY BACKUP · {n}"),
+            None => "AUTO BACKUP BEFORE THE FIRST WRITE".into(),
         };
         match (dev, st.mode) {
             (None, _) if st.midi.is_some() => {
@@ -820,11 +820,11 @@ impl eframe::App for App {
             }
             (_, Mode::Backup) => {
                 let dir = st.backup_dir.display().to_string();
-                if file_row(&p, "FOLDER", Some(dir), "OPEN FOLDER", "openfolder") {
+                if file_row(&p, "DEFAULT FOLDER", Some(dir), "OPEN FOLDER", "openfolder") {
                     self.ctl.open_backups();
                 }
                 p.text(56.0, 720.0, Align2::LEFT_CENTER,
-                    "Saves the whole flash (1 MiB, read and checked when the unit connected) with a .json describing it.",
+                    "Choose a name and folder for the full flash image (1 MiB) and its matching .json file.",
                     "tech", 15.0, DIM, 0.3);
                 p.text(56.0, 744.0, Align2::LEFT_CENTER, "Nothing is written to the unit.", "tech", 15.0, DIM, 0.3);
             }
@@ -833,16 +833,16 @@ impl eframe::App for App {
                     self.picker_opened(ui, ui.scope_id().with("chooserestore"));
                     self.ctl.choose_file(FileKind::Restore, rfd::FileDialog::new().set_parent(frame));
                 }
-                let chosen = st.file(FileKind::Restore);
+                let chosen = st.file_path(FileKind::Restore);
                 for (i, b) in st.backups.iter().take(2).enumerate() {
                     let y = 706.0 + i as f32 * 20.0;
                     let r = board.r(50.0, y - 10.0, 820.0, 20.0);
-                    let sel = chosen.as_deref() == Some(b.name.as_str());
-                    let label = format!("Backup {}, {}, firmware {}", b.name, b.time, b.firmware);
+                    let sel = chosen == Some(b.path.as_path());
+                    let label = format!("Backup {}, {}, firmware {}", b.path.display(), b.time, b.firmware);
                     let response = accessible_control(
                         ui,
                         r,
-                        ("backup", &b.name),
+                        ("backup", &b.path),
                         Role::RadioButton,
                         label,
                         ControlState { enabled: active, exposed: !modal },
@@ -855,12 +855,13 @@ impl eframe::App for App {
                         p.rect(board.r(50.0, y - 10.0, 2.0, 20.0), MINT);
                     }
                     let col = if sel { MINT } else { INK };
-                    p.text(58.0, y, Align2::LEFT_CENTER, &b.name, "plex", 14.0, col, 0.0);
+                    p.text_fit(58.0, y, &b.name, "plex", 14.0, 300.0, col, 0.0);
                     p.text(370.0, y, Align2::LEFT_CENTER, &b.time, "plex", 14.0, DIM, 0.0);
                     p.text_fit(530.0, y, &b.firmware, "plex", 14.0, 330.0, DIM, 0.0);
                     if response.clicked() {
                         self.ctl.pick_backup(b.path.clone());
                     }
+                    response.on_hover_text(b.path.display().to_string());
                 }
                 if checkbox(
                     ui,
@@ -873,7 +874,7 @@ impl eframe::App for App {
                 ) {
                     self.ctl.set_keep_boot(!st.keep_boot);
                 }
-                p.text(56.0, 772.0, Align2::LEFT_CENTER, &auto_line, "tech", 13.5, LAV, 2.0);
+                p.text_fit(56.0, 772.0, &auto_line, "tech", 13.5, 815.0, LAV, 2.0);
             }
             (_, Mode::Firmware) => {
                 if file_row(&p, "FIRMWARE FILE", st.file(FileKind::Firmware), "CHOOSE FILE", "choosefw") {
@@ -881,7 +882,7 @@ impl eframe::App for App {
                     self.ctl.choose_file(FileKind::Firmware, rfd::FileDialog::new().set_parent(frame));
                 }
                 p.text(56.0, 743.0, Align2::LEFT_CENTER, "The unit's bootloader is kept. To change it, use FLASH BOOTLOADER.", "plex", 14.0, DIM, 0.0);
-                p.text(56.0, 772.0, Align2::LEFT_CENTER, &auto_line, "tech", 13.5, LAV, 2.0);
+                p.text_fit(56.0, 772.0, &auto_line, "tech", 13.5, 815.0, LAV, 2.0);
             }
             (_, Mode::Bootloader) => {
                 p.text(56.0, 674.0, Align2::LEFT_CENTER, "SOURCE", "tech", 14.0, LAV, 1.5);
@@ -944,7 +945,7 @@ impl eframe::App for App {
                         }
                     }
                 }
-                p.text(56.0, 772.0, Align2::LEFT_CENTER, &auto_line, "tech", 13.5, LAV, 2.0);
+                p.text_fit(56.0, 772.0, &auto_line, "tech", 13.5, 815.0, LAV, 2.0);
             }
         }
 
@@ -956,7 +957,8 @@ impl eframe::App for App {
             (Phase::Working, Mode::Backup) => "SAVING…",
             (Phase::Working, _) => "WRITING…",
             (Phase::Done, _) => "DONE",
-            (_, Mode::Backup) => "SAVE FULL BACKUP",
+            (_, Mode::Backup) if picking => "CHOOSING…",
+            (_, Mode::Backup) => "SAVE FULL BACKUP…",
             (_, Mode::Restore) => "REVIEW & RESTORE",
             _ => "REVIEW & FLASH",
         };
@@ -968,7 +970,8 @@ impl eframe::App for App {
         p.text(lx + 48.0, 827.0, Align2::LEFT_CENTER, label, "cond", 32.0, KEYINK, 3.0);
         if primary.clicked() {
             if st.mode == Mode::Backup {
-                self.ctl.save_backup();
+                self.picker_opened(ui, primary.id);
+                self.ctl.save_backup(rfd::FileDialog::new().set_parent(frame));
             } else {
                 self.dialog = Dialog::Review;
             }
@@ -1321,9 +1324,9 @@ impl App {
                     let mut b = vec![(format!("{}: writes {} sectors ({} KiB): {}", plan.title, plan.count, plan.count * 4, plan.ranges), INK)];
                     b.extend(plan.notes.iter().filter(|n| !n.starts_with("Installs ")).map(|n| (n.clone(), INK)));
                     b.extend(plan.warnings.iter().map(|w| (format!("⚠ {w}"), WARN)));
-                    b.push((match &st.backup_saved {
-                        Some(n) => format!("Backup of this session: {n}; everything written is read back and verified."),
-                        None => "A full backup of the unit is saved first; everything written is read back and verified.".into(),
+                    b.push((match st.recovery_name.as_deref() {
+                        Some(n) => format!("Recovery backup: {n}. Everything written is read back and verified."),
+                        None => "A recovery backup is saved in the default folder first. Everything written is read back and verified.".into(),
                     }, MINT));
                     b.push(("Do not unplug or switch off the unit while it writes.".into(), BAD));
                     ("REVIEW", b, vec![("CANCEL", 0), ("WRITE", 2)])
@@ -1381,7 +1384,10 @@ impl App {
         let accessible_body = body.iter().map(|(text, _)| text.as_str()).filter(|text| !text.is_empty()).collect::<Vec<_>>().join(" ");
         // wrapped to the dialog's text width, measured in the font itself
         let fits = |l: &str| p.measure(l, "tech", 16.5, 0.2) <= 690.0;
-        let wrapped: Vec<(String, Color32)> = body.into_iter().flat_map(|(t, c)| wrap(&t, &fits).into_iter().map(move |l| (l, c))).collect();
+        let mut wrapped: Vec<(String, Color32)> = body.into_iter().flat_map(|(t, c)| wrap(&t, &fits).into_iter().map(move |l| (l, c))).collect();
+        if st.alert.is_some() {
+            fit_alert(&mut wrapped);
+        }
         let review = self.dialog == Dialog::Review && st.alert.is_none();
         let h = 150.0 + wrapped.len() as f32 * 27.0 + if review { 66.0 } else { 0.0 }
             + if choices.is_empty() { 0.0 } else { 12.0 + choices.len() as f32 * 30.0 };
@@ -1548,6 +1554,15 @@ impl App {
     }
 }
 
+/// Keep OK on the board even for a path thousands of characters long.
+/// Only shorten the painted alert. The accessible text and log keep the full path.
+fn fit_alert(lines: &mut Vec<(String, Color32)>) {
+    const KEEP: usize = 12;
+    if lines.len() > 2 * KEEP + 1 {
+        lines.splice(KEEP..lines.len() - KEEP, [("…".into(), DIM)]);
+    }
+}
+
 /// Lines of text, broken at spaces so that each one fits; an empty text is one
 /// empty line.
 fn wrap(text: &str, fits: &dyn Fn(&str) -> bool) -> Vec<String> {
@@ -1563,7 +1578,17 @@ fn wrap(text: &str, fits: &dyn Fn(&str) -> bool) -> Vec<String> {
         if !line.is_empty() {
             line.push(' ');
         }
-        line.push_str(word);
+        if line.is_empty() && !fits(word) {
+            // A saved path can be wider than the dialog without a single space.
+            for ch in word.chars() {
+                if !line.is_empty() && !fits(&format!("{line}{ch}")) {
+                    out.push(std::mem::take(&mut line));
+                }
+                line.push(ch);
+            }
+        } else {
+            line.push_str(word);
+        }
     }
     if !line.is_empty() {
         out.push(line);
@@ -1664,9 +1689,17 @@ impl Painter<'_> {
     /// Text at board (x, y) with letter spacing; returns its width in board units.
     #[allow(clippy::too_many_arguments)]
     fn text(&self, x: f32, y: f32, anchor: Align2, s: &str, family: &str, size: f32, color: Color32, spacing: f32) -> f32 {
+        self.draw_text(x, y, anchor, s, family, size, color, spacing, f32::INFINITY)
+    }
+    #[allow(clippy::too_many_arguments)]
+    fn draw_text(&self, x: f32, y: f32, anchor: Align2, s: &str, family: &str, size: f32, color: Color32, spacing: f32, max_w: f32) -> f32 {
         let b = self.b;
         self.note(family, s);
         let mut job = egui::text::LayoutJob::default();
+        if max_w.is_finite() {
+            // Even at the minimum size a custom filename can run into the next column.
+            job.wrap = egui::text::TextWrapping::truncate_at_width(max_w * b.s);
+        }
         job.append(
             s,
             0.0,
@@ -1692,7 +1725,7 @@ impl Painter<'_> {
         while z > size * 0.6 && self.measure(s, family, z, spacing) > max_w {
             z -= 1.0;
         }
-        self.text(x, y, Align2::LEFT_CENTER, s, family, z, color, spacing)
+        self.draw_text(x, y, Align2::LEFT_CENTER, s, family, z, color, spacing, max_w)
     }
     /// A section label in lavender, optionally with a rule to `rule_to`.
     fn label(&self, x: f32, y: f32, s: &str, rule_to: Option<f32>) {
@@ -1869,6 +1902,29 @@ fn noise_texture(ctx: &egui::Context) -> TextureHandle {
 mod accessibility_tests {
     use super::*;
     use egui::accesskit::{Action, Role, Toggled};
+
+    #[test]
+    fn save_dialog_wraps_long_paths_without_losing_characters() {
+        let path = "/home/user/backups/鍵盤-2026-12-17.bin";
+        let fits = |s: &str| s.chars().count() <= 12;
+        let lines = wrap(path, &fits);
+        assert!(lines.iter().all(|l| fits(l)));
+        assert_eq!(lines.concat(), path);
+    }
+
+    #[test]
+    fn long_backup_path_keeps_the_filename_and_ok_on_screen() {
+        let path = format!("{}/", "W".repeat(200)).repeat(19) + "backup.bin";
+        let mut lines = vec![("Backup saved:".into(), MINT)];
+        lines.extend(wrap(&path, &|s| s.len() <= 72).into_iter().map(|line| (line, MINT)));
+        let height = |n: usize| 150.0 + n as f32 * 27.0;
+        assert!(height(lines.len()) > H);
+        fit_alert(&mut lines);
+        assert!(height(lines.len()) <= H);
+        assert_eq!(lines[0].0, "Backup saved:");
+        assert!(lines.iter().any(|(s, _)| s == "…"));
+        assert!(lines.last().unwrap().0.ends_with("backup.bin"));
+    }
 
     fn node<'a>(nodes: &'a [(egui::accesskit::NodeId, egui::accesskit::Node)], label: &str) -> &'a egui::accesskit::Node {
         nodes

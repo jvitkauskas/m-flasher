@@ -134,7 +134,10 @@ pub struct Shared {
     pub log: Vec<String>,
     pub backups: Vec<BackupInfo>,
     pub backup_dir: PathBuf,
-    pub backup_saved: Option<String>,
+    /// Last Save As destination for the completion message and Restore.
+    pub manual_backup: Option<PathBuf>,
+    /// Automatic backup checked before the last write attempt.
+    pub recovery_name: Option<String>,
     pub open_version: String,
     // the user's choices
     pub mode: Mode,
@@ -164,8 +167,21 @@ fn file_key(k: FileKind) -> &'static str {
 }
 
 impl Shared {
+    pub fn manual_backup_name(&self) -> Option<String> {
+        self.manual_backup.as_ref()?.file_name().map(|n| n.to_string_lossy().into_owned())
+    }
+
+    fn backup_stage(&self) -> Stage {
+        let saved = if self.mode == Mode::Backup { self.manual_backup.is_some() } else { self.recovery_name.is_some() };
+        if saved { Stage::Done } else { Stage::Idle }
+    }
+
+    pub fn file_path(&self, k: FileKind) -> Option<&Path> {
+        self.files.get(file_key(k)).map(PathBuf::as_path)
+    }
+
     pub fn file(&self, k: FileKind) -> Option<String> {
-        self.files.get(file_key(k)).and_then(|p| p.file_name()).map(|n| n.to_string_lossy().into_owned())
+        self.file_path(k)?.file_name().map(|n| n.to_string_lossy().into_owned())
     }
 }
 
@@ -242,7 +258,8 @@ impl Controller {
                 log: vec![],
                 backups: vec![],
                 backup_dir,
-                backup_saved: None,
+                manual_backup: None,
+                recovery_name: None,
                 open_version: open_version.clone(),
                 mode: Mode::Firmware,
                 files: HashMap::new(),
@@ -485,7 +502,8 @@ impl Controller {
             s.map = vec![Region::Free; 256];
             s.stage = [Stage::Idle; 4];
             s.pct = 0.0;
-            s.backup_saved = None;
+            s.manual_backup = None;
+            s.recovery_name = None;
             s.suggest_boot = None;
         });
     }
@@ -605,12 +623,11 @@ impl Controller {
         let result = match mode {
             Mode::Backup => {
                 *self.plan.lock().unwrap() = None;
-                let dir = self.shared.lock().unwrap().backup_dir.display().to_string();
                 self.with(|s| {
                     s.marks.clear();
                     s.plan = Some(PlanView { kind: PlanKind::Backup, title: "Save a full backup".into(), count: 0,
                         ranges: "0x00000-0xFFFFF".into(), short: String::new(),
-                        notes: vec![format!("Reads all 256 sectors (1 MiB) into {dir}; writes nothing to the unit.")],
+                        notes: vec!["Choose a name and folder for all 256 sectors (1 MiB). Nothing is written to the unit.".into()],
                         warnings: vec![], ready: true });
                 });
                 return;
@@ -680,7 +697,10 @@ impl Controller {
     fn replan(&self) {
         if self.unit.lock().map(|u| u.is_some()).unwrap_or(false) {
             self.work("planning", |c| {
-                c.with(|s| if s.phase == Phase::Done { s.phase = Phase::Ready });
+                c.with(|s| {
+                    if s.phase == Phase::Done { s.phase = Phase::Ready; }
+                    s.stage[1] = s.backup_stage();
+                });
                 c.replan_now();
                 Ok(())
             });
@@ -815,23 +835,52 @@ impl Controller {
         self.replan();
     }
 
-    pub fn save_backup(&self) {
-        self.work("backup", |c| {
+    pub fn save_backup(&self, dialog: rfd::FileDialog) {
+        self.save_backup_with(move |c| {
+            let (dir, stem) = {
+                let g = c.unit.lock().unwrap();
+                let u = g.as_ref().ok_or_else(|| Error::Refused("no unit connected".into()))?;
+                (u.backup_dir.clone(), u.backup_stem())
+            };
+            let mut dialog = dialog.set_title("Save full backup")
+                .add_filter("Flash backups", &["bin"]).set_file_name(format!("{stem}.bin"));
+            // A missing or unwritable default must not prevent choosing another folder.
+            if crate::ops::create_dirs(&dir).is_ok() {
+                dialog = dialog.set_directory(dir);
+            }
+            Ok(dialog.save_file())
+        });
+    }
+
+    fn save_backup_with(&self, pick: impl FnOnce(&Controller) -> Result<Option<PathBuf>, Error> + Send + 'static) {
+        // Keep this session busy through Save As. The scanner cannot replace
+        // the unit behind the dialog, and no lock is held while the user types.
+        let admit = |s: &Shared| s.mode == Mode::Backup && s.phase == Phase::Ready
+            && self.picking.swap(1, Ordering::SeqCst) == 0;
+        self.work_if("backup", admit, move |c| {
+            let claim = PickerClaim(Some(c.clone()));
+            // Return through work_if even if the native picker unwinds, so
+            // both the picker claim and the session's busy flag are released.
+            let picked = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| pick(c)))
+                .map_err(|_| Error::Io("The backup dialog failed to open.".into()))??;
+            drop(claim);
+            let Some(path) = picked else { return Ok(()) };
+            let g = c.unit.lock().unwrap();
+            let u = g.as_ref().ok_or_else(|| Error::Refused("no unit connected".into()))?;
             c.with(|s| {
                 s.phase = Phase::Working;
                 s.stage[1] = Stage::Active;
             });
-            let path = {
-                let mut g = c.unit.lock().unwrap();
-                let u = g.as_mut().ok_or_else(|| Error::Refused("no unit connected".into()))?;
-                u.save_backup(None)?
-            };
+            let path = u.save_backup_as(path).inspect_err(|_| {
+                c.with(|s| s.stage[1] = s.backup_stage());
+            })?;
+            drop(g);
             c.log(format!("Backup saved: {}", path.display()));
+            c.with(|s| s.manual_backup = Some(path.clone()));
             c.refresh_backups();
             c.with(|s| {
                 s.phase = Phase::Done;
                 s.stage[1] = Stage::Done;
-                s.backup_saved = path.file_name().map(|n| n.to_string_lossy().into_owned());
                 s.alert = Some((AlertKind::Done, format!("Backup saved:\n{}", path.display())));
             });
             Ok(())
@@ -857,16 +906,21 @@ impl Controller {
             c.with(|s| {
                 s.phase = Phase::Working;
                 s.alert = None;
-                s.stage = [Stage::Done, if s.backup_saved.is_some() { Stage::Done } else { Stage::Idle }, Stage::Idle, Stage::Idle];
+                s.stage = [Stage::Done, s.backup_stage(), Stage::Idle, Stage::Idle];
                 s.pct = 0.0;
                 s.cur = None;
             });
             let mut run = 0usize;
+            let mut erase_started = false;
             let mut event = |e: Event| {
                 c.with(|s| {
                     match e {
-                        Event::Backup => s.stage[1] = Stage::Active,
+                        Event::Backup => {
+                            s.recovery_name = None;
+                            s.stage[1] = Stage::Active;
+                        }
                         Event::Erase(a) => {
+                            erase_started = true;
                             s.stage[1] = Stage::Done;
                             s.stage[2] = Stage::Active;
                             s.stage[3] = Stage::Idle;
@@ -902,17 +956,21 @@ impl Controller {
                 });
             };
             let mut log_lines = vec![];
-            let have_backup;
             let result = {
                 let mut g = c.unit.lock().unwrap();
                 let u = g.as_mut().ok_or_else(|| Error::Refused("no unit connected".into()))?;
                 let r = u.apply(&plan, &mut event, &mut |m| log_lines.push(m));
-                have_backup = u.backup_path.is_some();
-                let saved = u.backup_path.as_ref().and_then(|p| p.file_name()).map(|n| n.to_string_lossy().into_owned());
                 let view = device_view(u);
                 let map = sector_map(&u.flash, u.dev.chip_key(), u.board());
                 c.with(|s| {
-                    s.backup_saved = saved;
+                    // A failed replacement retains the previous recovery path
+                    // for retry, but that pair has not been verified this time.
+                    if erase_started {
+                        s.recovery_name = u.recovery_path().and_then(Path::file_name)
+                            .map(|n| n.to_string_lossy().into_owned());
+                    } else {
+                        s.stage[1] = Stage::Idle;
+                    }
                     s.device = Some(view);
                     s.map = map;
                 });
@@ -922,11 +980,11 @@ impl Controller {
                 c.log(m);
             }
             c.log_retries();
-            if result.is_err() && !have_backup {
-                c.log("Nothing was written: the backup that comes first could not be saved.".into());
+            if result.is_err() && !erase_started {
+                c.log("The recovery backup could not be saved. No sectors were erased in this attempt.".into());
             } else if result.is_err() {
-                c.log("Nothing is lost: the backup is saved. Choose the same operation again to finish it; only what is \
-                       still missing is written.".into());
+                c.log("Check that you can access the backup. Choose the same operation again to finish writing \
+                       the remaining sectors.".into());
             }
             c.refresh_backups();
             result?;
@@ -995,8 +1053,11 @@ impl Controller {
     }
 
     fn refresh_backups(&self) {
-        let dir = self.shared.lock().unwrap().backup_dir.clone();
-        let list = recent_backups(&dir, 6);
+        let (dir, saved) = {
+            let s = self.shared.lock().unwrap();
+            (s.backup_dir.clone(), s.manual_backup.clone())
+        };
+        let list = recent_backups(&dir, saved, 6);
         self.with(|s| s.backups = list);
     }
 }
@@ -1061,13 +1122,24 @@ fn device_view(u: &Unit) -> DeviceView {
     }
 }
 
-fn recent_backups(dir: &Path, n: usize) -> Vec<BackupInfo> {
-    let Ok(rd) = std::fs::read_dir(dir) else { return vec![] };
-    let mut v: Vec<(std::time::SystemTime, PathBuf)> = rd.flatten()
-        .filter(|e| e.path().extension().is_some_and(|x| x == "bin"))
-        .filter_map(|e| Some((e.metadata().ok()?.modified().ok()?, e.path())))
-        .collect();
-    v.sort_by(|a, b| b.0.cmp(&a.0));
+fn recent_backups(dir: &Path, saved: Option<PathBuf>, n: usize) -> Vec<BackupInfo> {
+    let mut v = vec![];
+    if let Ok(entries) = std::fs::read_dir(dir) {
+        for entry in entries.flatten() {
+            let path = entry.path();
+            if path.extension().is_some_and(|x| x.eq_ignore_ascii_case("bin"))
+                && let Ok(time) = entry.metadata().and_then(|m| m.modified()) {
+                v.push((time, path));
+            }
+        }
+    }
+    v.sort_by_key(|(time, _)| std::cmp::Reverse(*time));
+    // Restore only shows two rows. A removable drive's clock may be behind,
+    // so put this session's custom destination first regardless of its time.
+    if let Some(path) = saved.filter(|p| p.parent() != Some(dir))
+        && let Ok(time) = path.metadata().and_then(|m| m.modified()) {
+        v.insert(0, (time, path));
+    }
     v.into_iter().take(n).map(|(t, p)| {
         let json = std::fs::read_to_string(p.with_extension("json")).unwrap_or_default();
         let firmware = json.split("\"firmware\": \"").nth(1).and_then(|r| r.split('"').next()).unwrap_or("").to_string();
@@ -1113,10 +1185,94 @@ mod picker_tests {
 
     fn wait_closed(c: &Controller) {
         let start = std::time::Instant::now();
-        while c.picking() {
+        while c.picking() || c.snapshot().busy {
             assert!(start.elapsed() < Duration::from_secs(5), "picker did not finish");
             std::thread::sleep(Duration::from_millis(1));
         }
+    }
+
+    #[test]
+    fn backup_progress_distinguishes_manual_exports_from_recovery() {
+        let c = Controller::idle(egui::Context::default());
+        let mut s = c.snapshot();
+        s.mode = Mode::Backup;
+        s.manual_backup = Some(PathBuf::from("export.bin"));
+        assert_eq!(s.backup_stage(), Stage::Done);
+        s.mode = Mode::Firmware;
+        assert_eq!(s.backup_stage(), Stage::Idle);
+        s.recovery_name = Some("original.bin".into());
+        assert_eq!(s.backup_stage(), Stage::Done);
+        assert_eq!(s.manual_backup_name().as_deref(), Some("export.bin"));
+        s.manual_backup = None;
+        s.mode = Mode::Backup;
+        assert_eq!(s.backup_stage(), Stage::Idle);
+    }
+
+    #[test]
+    fn cancelling_save_as_keeps_the_session_and_releases_the_picker() {
+        let c = Controller::idle(egui::Context::default());
+        c.with(|s| {
+            s.mode = Mode::Backup;
+            s.phase = Phase::Ready;
+            s.manual_backup = Some(PathBuf::from("earlier.bin"));
+            s.stage[1] = Stage::Done;
+        });
+        let (opened, wait) = mpsc::channel();
+        let (cancel, close) = mpsc::channel();
+        c.save_backup_with(move |_| {
+            opened.send(()).unwrap();
+            close.recv().unwrap();
+            Ok(None)
+        });
+        wait.recv_timeout(Duration::from_secs(5)).unwrap();
+        assert!(c.snapshot().picking && c.snapshot().busy);
+        let (duplicate, rx) = mpsc::channel();
+        c.save_backup_with(move |_| {
+            let _ = duplicate.send(());
+            Ok(None)
+        });
+        assert!(matches!(rx.recv_timeout(Duration::from_secs(1)), Err(mpsc::RecvTimeoutError::Disconnected)));
+        cancel.send(()).unwrap();
+        wait_closed(&c);
+        let s = c.snapshot();
+        assert!(!s.picking && s.alert.is_none());
+        assert_eq!(s.phase, Phase::Ready);
+        assert_eq!(s.stage[1], Stage::Done);
+        assert_eq!(s.manual_backup_name().as_deref(), Some("earlier.bin"));
+    }
+
+    #[test]
+    fn a_failed_save_dialog_releases_the_session() {
+        let c = Controller::idle(egui::Context::default());
+        c.with(|s| {
+            s.mode = Mode::Backup;
+            s.phase = Phase::Ready;
+        });
+        c.save_backup_with(|_| panic!("file dialog failed"));
+        wait_closed(&c);
+        let s = c.snapshot();
+        assert!(matches!(s.alert, Some((AlertKind::Error, _))));
+        assert!(s.manual_backup.is_none());
+    }
+
+    #[test]
+    fn recent_backups_include_the_selected_file_only_from_another_folder() {
+        let root = std::env::temp_dir().join(format!("m-flasher-recent-{}", std::process::id()));
+        let default = root.join("backups");
+        std::fs::create_dir_all(&default).unwrap();
+        let saved = root.join("custom.BIN");
+        let automatic = default.join("auto.bin");
+        for path in [&saved, &automatic, &default.join("another.bin"), &root.join("unrelated.bin")] {
+            std::fs::write(path, []).unwrap();
+        }
+        std::fs::File::options().write(true).open(&saved).unwrap()
+            .set_modified(std::time::UNIX_EPOCH + Duration::from_secs(946684800)).unwrap();
+        let list = recent_backups(&default, Some(saved.clone()), 2);
+        assert_eq!(list[0].path, saved);
+        assert_eq!(list[1].path.parent(), Some(default.as_path()));
+        assert_eq!(recent_backups(&default, Some(saved), 6).len(), 3);
+        assert_eq!(recent_backups(&default, Some(automatic), 6).len(), 2);
+        std::fs::remove_dir_all(root).unwrap();
     }
 
     #[test]

@@ -15,8 +15,9 @@ Pro / Elite, and install m-bootloader.
 3. Put the unit in download mode and connect it with a USB data cable:
    - with m-bootloader: hold REC (SMK-37: SEQ REC) while switching on;
    - Felucca, SLOOP, Snoop37: hold OCT- and OCT+ for 5 s while it runs.
-4. Start with "Back up the whole flash". Backups go to
-   ~/Documents/M-Flasher/backups.
+4. Choose "Back up the whole flash", then "Save full backup" to pick a
+   folder and filename. Keep the .bin and .json together. Automatic
+   backups go to ~/Documents/M-Flasher/backups.
 
 With arguments it is a command-line tool: ./m-flasher info, backup,
 restore, firmware, bootloader (./m-flasher --help).

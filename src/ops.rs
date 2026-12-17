@@ -140,7 +140,8 @@ pub struct Session<F: Flash> {
     pub flash: Vec<u8>,
     pub analysis: Analysis,
     pub backup_dir: PathBuf,
-    pub backup_path: Option<PathBuf>,
+    // Only the pre-write check can establish or replace the recovery pair.
+    recovery: Option<Recovery>,
     pub board_override: Option<&'static Board>,
     /// The flash chip's factory-unique ID (our loader only): which unit this is.
     pub unit_id: Option<String>,
@@ -197,7 +198,7 @@ impl<F: Flash> Session<F> {
         }
         let analysis = Analysis::new(&a, Some(dev.flash_id()), dev.chip_key());
         let unit_id = dev.unique_id();
-        Ok(Session { dev, flash: a, analysis, backup_dir, backup_path: None, board_override: None, unit_id, display: false })
+        Ok(Session { dev, flash: a, analysis, backup_dir, recovery: None, board_override: None, unit_id, display: false })
     }
 
     pub fn board(&self) -> Option<&'static Board> {
@@ -254,24 +255,31 @@ impl<F: Flash> Session<F> {
         }
     }
 
-    pub fn save_backup(&mut self, dir: Option<&Path>) -> Result<PathBuf, Error> {
-        let dir = dir.map(Path::to_path_buf).unwrap_or_else(|| self.backup_dir.clone());
-        create_dirs(&dir).map_err(|e| Error::Io(format!("cannot create {}: {e}", dir.display())))?;
-        let stamp = chrono::Local::now().format("%Y%m%d-%H%M%S").to_string();
+    pub fn backup_stem(&self) -> String {
         let model = self.board().map(|b| b.key).unwrap_or("unknown");
-        // two backups in the same second: the second gets -2 (and so on). The
-        // name is taken by creating the file, so that another M-Flasher saving
-        // at the same moment gets the next one, and neither writes over the other's.
-        let (path, file) = (1..)
-            .map(|i| dir.join(if i == 1 { format!("{model}-{stamp}.bin") } else { format!("{model}-{stamp}-{i}.bin") }))
-            .filter(|p| !p.with_extension("json").exists())
-            .find_map(|p| match create_new(&p) {
-                Ok(f) => Some(Ok((p, f))),
-                Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => None,
-                Err(e) => Some(Err(Error::Io(format!("cannot write {}: {e}", p.display())))),
-            })
-            .unwrap()?;
-        write_synced(&path, file, &self.flash)?;
+        format!("{model}-{}", chrono::Local::now().format("%Y%m%d-%H%M%S"))
+    }
+
+    /// The CLI backup command exports the current image to a free filename.
+    pub fn save_backup(&self, dir: Option<&Path>) -> Result<PathBuf, Error> {
+        self.snapshot().save_in(dir.unwrap_or(&self.backup_dir), &self.backup_stem())
+    }
+
+    /// The Save As dialog chose this exact name. Some systems append the
+    /// extension themselves. Keep dots in names such as "before 1.0.4".
+    pub fn save_backup_as(&self, mut path: PathBuf) -> Result<PathBuf, Error> {
+        if !path.extension().is_some_and(|ext| ext.eq_ignore_ascii_case("bin")) {
+            path.add_extension("bin");
+        }
+        let Some(files) = create_backup_files(&path)? else {
+            return refuse(format!("{} or its .json already exists. Choose a new backup name.", path.display()));
+        };
+        self.snapshot().write(&path, files)?;
+        Ok(path)
+    }
+
+    fn snapshot(&self) -> Backup {
+        let stamp = chrono::Local::now().format("%Y%m%d-%H%M%S");
         let mut json = String::from("{\n");
         for (k, v) in self.info() {
             json += &format!("  \"{k}\": \"{}\",\n", v.replace('\\', "\\\\").replace('"', "\\\""));
@@ -279,15 +287,34 @@ impl<F: Flash> Session<F> {
         let sha: String = Sha256::digest(&self.flash).iter().map(|b| format!("{b:02x}")).collect();
         json += &format!("  \"sha256\": \"{sha}\",\n");
         json += &format!("  \"saved\": \"{stamp}\",\n  \"tool\": \"m-flasher {}\"\n}}\n", env!("CARGO_PKG_VERSION"));
-        let json_path = path.with_extension("json");
-        let file = create_new(&json_path).map_err(|e| Error::Io(format!("cannot write {}: {e}", json_path.display())))?;
-        write_synced(&json_path, file, json.as_bytes())?;
-        // the two names are on the disk too, not only what the files hold
-        sync_dir(&dir).map_err(|e| Error::Io(format!("cannot save the backup in {}: {e}", dir.display())))?;
-        give_to_sudo_user(&path);
-        give_to_sudo_user(&path.with_extension("json"));
-        self.backup_path = Some(path.clone());
-        Ok(path)
+        Backup { image: self.flash.clone(), json }
+    }
+
+    pub fn recovery_path(&self) -> Option<&Path> {
+        self.recovery.as_ref().map(|r| r.path.as_path())
+    }
+
+    /// The automatic copy must survive losing both the manual export's
+    /// drive and the USB session. Always use the configured backup folder.
+    fn ensure_backup(&mut self, event: &mut dyn FnMut(Event), log: &mut dyn FnMut(String)) -> Result<(), Error> {
+        let stem = self.backup_stem();
+        let recovery = if let Some(recovery) = &mut self.recovery {
+            if recovery.backup.matches(&recovery.path) {
+                return Ok(());
+            }
+            event(Event::Backup);
+            log("Recovery backup unavailable or changed. Saving another copy.".into());
+            // If saving fails, keep the old path so we can recheck it on retry.
+            recovery.path = recovery.backup.save_in(&self.backup_dir, &stem)?;
+            recovery
+        } else {
+            event(Event::Backup);
+            let backup = self.snapshot();
+            let path = backup.save_in(&self.backup_dir, &stem)?;
+            self.recovery.insert(Recovery { backup, path })
+        };
+        log(format!("Backup saved: {}", recovery.path.display()));
+        Ok(())
     }
 
     /// backup_unit: the unit ID saved with the backup, if any. When both it and
@@ -565,11 +592,7 @@ impl<F: Flash> Session<F> {
             log("Nothing to write".into());
             return Ok(());
         }
-        if self.backup_path.is_none() {
-            event(Event::Backup);
-            let p = self.save_backup(None)?;
-            log(format!("Backup saved: {}", p.display()));
-        }
+        self.ensure_backup(event, log)?;
         let what = if plan.title.starts_with("Install firmware") { " INSTALL FIRMWARE" }
             else if plan.title.starts_with("Restore") { " RESTORE BACKUP" } else { " BOOTLOADER" };
         let total = plan.sectors.len();
@@ -609,7 +632,7 @@ impl<F: Flash> Session<F> {
                     self.flash[a..b].copy_from_slice(&got);
                     return refuse(format!("0x{a:05X}-0x{:05X} does not read back as written. Do not switch the unit off: \
                                            try again, with another cable or port. Your backup: {}",
-                                          b - 1, self.backup_path.as_ref().map(|p| p.display().to_string()).unwrap_or_default()));
+                                          b - 1, self.recovery_path().map(|p| p.display().to_string()).unwrap_or_default()));
                 }
                 attempt += 1;
             }
@@ -630,9 +653,78 @@ impl<F: Flash> Session<F> {
     }
 }
 
-/// A new file: never one that exists.
-fn create_new(path: &Path) -> std::io::Result<std::fs::File> {
-    std::fs::OpenOptions::new().write(true).create_new(true).open(path)
+/// The original pair stays together even if a failed write changes the
+/// session's current flash image and the user exports that image separately.
+struct Recovery {
+    backup: Backup,
+    path: PathBuf,
+}
+
+struct Backup {
+    image: Vec<u8>,
+    json: String,
+}
+
+impl Backup {
+    fn save_in(&self, dir: &Path, stem: &str) -> Result<PathBuf, Error> {
+        create_dirs(dir).map_err(|e| Error::Io(format!("cannot create {}: {e}", dir.display())))?;
+        let mut path = dir.join(format!("{stem}.bin"));
+        let mut suffix = 2;
+        loop {
+            if let Some(files) = create_backup_files(&path)? {
+                self.write(&path, files)?;
+                return Ok(path);
+            }
+            path = dir.join(format!("{stem}-{suffix}.bin"));
+            suffix += 1;
+        }
+    }
+
+    fn matches(&self, path: &Path) -> bool {
+        let matches = |p: &Path, expected: &[u8]| {
+            p.symlink_metadata().is_ok_and(|m| m.is_file() && m.len() == expected.len() as u64)
+                && std::fs::read(p).is_ok_and(|bytes| bytes == expected)
+        };
+        matches(&path.with_extension("json"), self.json.as_bytes()) && matches(path, &self.image)
+    }
+
+    fn write(&self, path: &Path, (image, metadata): (std::fs::File, std::fs::File)) -> Result<(), Error> {
+        let json_path = path.with_extension("json");
+        let result = write_synced(path, image, &self.image)
+            .and_then(|()| write_synced(&json_path, metadata, self.json.as_bytes()));
+        if let Err(e) = result {
+            // Neither file existed before this attempt. A partial image must
+            // not appear in the restore list as a usable backup.
+            let _ = std::fs::remove_file(path);
+            let _ = std::fs::remove_file(&json_path);
+            return Err(e);
+        }
+        // The two names are on the disk too, not only what the files hold.
+        let dir = path.parent().filter(|d| !d.as_os_str().is_empty()).unwrap_or(Path::new("."));
+        sync_dir(dir).map_err(|e| Error::Io(format!("cannot save the backup in {}: {e}", dir.display())))?;
+        give_to_sudo_user(path);
+        give_to_sudo_user(&json_path);
+        Ok(())
+    }
+}
+
+/// Reserve both names before writing anything. A second M-Flasher can
+/// race us, and the native dialog only knows about the .bin, not the .json.
+fn create_backup_files(path: &Path) -> Result<Option<(std::fs::File, std::fs::File)>, Error> {
+    let create = |p: &Path| match std::fs::File::create_new(p) {
+        Ok(file) => Ok(Some(file)),
+        Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => Ok(None),
+        Err(e) => Err(Error::Io(format!("cannot write {}: {e}", p.display()))),
+    };
+    let Some(image) = create(path)? else { return Ok(None) };
+    match create(&path.with_extension("json")) {
+        Ok(Some(metadata)) => Ok(Some((image, metadata))),
+        other => {
+            drop(image);
+            let _ = std::fs::remove_file(path);
+            other.map(|_| None)
+        }
+    }
 }
 
 /// Writes a file and has the system put it on the disk before returning: a

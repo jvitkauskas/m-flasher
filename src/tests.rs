@@ -36,6 +36,7 @@ pub struct FakeFlash {
     pub key: u16,
     pub id: u32,
     pub fail_writes: usize,
+    pub disconnect_on_program: bool,
     pub programmed: usize,
     /// Behave like our loader: on-chip CRC32 and a unique ID.
     pub own: Option<String>,
@@ -44,7 +45,7 @@ pub struct FakeFlash {
 
 impl FakeFlash {
     pub fn new(mem: Vec<u8>) -> Self {
-        FakeFlash { mem, key: 0x980F, id: 0xEB6014, fail_writes: 0, programmed: 0, own: None, reads: 0 }
+        FakeFlash { mem, key: 0x980F, id: 0xEB6014, fail_writes: 0, disconnect_on_program: false, programmed: 0, own: None, reads: 0 }
     }
 }
 
@@ -75,6 +76,9 @@ impl Flash for FakeFlash {
         Ok(())
     }
     fn program(&mut self, addr: usize, data: &[u8], progress: &mut dyn FnMut(usize)) -> Result<(), ScsiError> {
+        if self.disconnect_on_program {
+            return Err(ScsiError::Failed("device disconnected".into()));
+        }
         self.programmed += 1;
         let mut d = data.to_vec();
         if self.fail_writes > 0 {
@@ -317,7 +321,7 @@ fn minifm_and_fm1_cross_flash_both_ways() {
     apply(&mut s, &p).unwrap();
     assert_eq!(s.analysis.firmware_text, "FM-1 016 (stock)");
     assert_eq!(s.analysis.app_status, AppStatus::Ok);
-    assert_eq!(std::fs::read(s.backup_path.as_ref().unwrap()).unwrap(), mini, "the MiniFM firmware can be restored");
+    assert_eq!(std::fs::read(s.recovery_path().unwrap()).unwrap(), mini, "the MiniFM firmware can be restored");
 
     let p = s.plan_firmware(&mini_pkg).unwrap();
     assert!(p.warnings.iter().any(|w| w.contains("report itself")), "{:?}", p.warnings);
@@ -384,7 +388,7 @@ fn declared_settings_are_never_erased() {
 #[test]
 fn a_backup_that_no_longer_matches_its_checksum_is_refused() {
     let dir = std::env::temp_dir().join(format!("mflasher-sha-{}", std::process::id()));
-    let mut s = session(vec![0xFF; 0x100000]);
+    let s = session(vec![0xFF; 0x100000]);
     let path = s.save_backup(Some(&dir)).unwrap();
     let mut data = std::fs::read(&path).unwrap();
     crate::ops::check_backup_file(&path, &data).unwrap();
@@ -862,7 +866,7 @@ fn fm1_016_upgrade_reinstall_and_downgrade() {
     apply(&mut s, &p).unwrap();
     assert_eq!(s.analysis.firmware_text, "FM-1 016 (stock)");
     assert_eq!(s.analysis.app_status, AppStatus::Ok);
-    assert_eq!(std::fs::read(s.backup_path.as_ref().unwrap()).unwrap(), old);
+    assert_eq!(std::fs::read(s.recovery_path().unwrap()).unwrap(), old);
 
     // reinstalling it over data of its own changes nothing past the package
     s.dev.mem[0xBA000..0xBB000].fill(0x5A);
@@ -928,7 +932,7 @@ fn firmware_over_snoop37() {
     let stock = need!("smk37-stock.bin");
     assert_eq!(s.dev.mem[BOOT_AREA..0x9D000], stock[BOOT_AREA..0x9D000]);
     assert_eq!(app_files_status(&s.dev.mem, 0x980F), AppStatus::Ok);
-    assert!(s.backup_path.as_ref().unwrap().exists());
+    assert!(s.recovery_path().unwrap().exists());
 }
 
 #[test]
@@ -1220,6 +1224,146 @@ fn unit_id_decides_same_unit() {
     assert_eq!(p.allowed, vec![(0, 0x100000)], "... but the IDs say it is this unit's backup");
     let p = s.plan_restore(&stock, Some("bbbbbbbbbbbbbbbb"), false).unwrap();
     assert!(!p.warnings.is_empty() && p.allowed != vec![(0, 0x100000)], "identical data, another unit's ID");
+}
+
+#[test]
+fn save_as_keeps_the_name_folder_and_restore_metadata() {
+    let s = session_with(own(vec![0x5A; FLASH_SIZE], "0123456789ABCDEF"));
+    let dir = s.backup_dir.with_extension("custom");
+    std::fs::create_dir_all(&dir).unwrap();
+    for (chosen, expected) in [("My backup", "My backup.bin"), ("Before 1.0.4", "Before 1.0.4.bin"),
+                               ("鍵盤.bin", "鍵盤.bin"), ("Original.BIN", "Original.BIN")] {
+        let path = s.save_backup_as(dir.join(chosen)).unwrap();
+        assert_eq!(path, dir.join(expected));
+        assert!(s.recovery_path().is_none());
+        let data = std::fs::read(&path).unwrap();
+        assert_eq!(data, s.flash);
+        assert_eq!(crate::ops::backup_unit_id(&path), s.unit_id);
+        crate::ops::check_backup_file(&path, &data).unwrap();
+        let mut changed = data;
+        changed[0] ^= 1;
+        assert!(crate::ops::check_backup_file(&path, &changed).is_err());
+    }
+    assert!(!s.backup_dir.exists());
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
+#[test]
+fn save_as_never_replaces_either_file_or_claims_a_failed_backup() {
+    let s = session(vec![0xFF; FLASH_SIZE]);
+    let dir = s.backup_dir.clone();
+    std::fs::create_dir_all(&dir).unwrap();
+    let path = dir.join("mine.bin");
+    let json = path.with_extension("json");
+    for (taken, other) in [(&path, &json), (&json, &path)] {
+        std::fs::write(taken, b"keep").unwrap();
+        assert!(matches!(s.save_backup_as(path.clone()), Err(Error::Refused(_))));
+        assert_eq!(std::fs::read(taken).unwrap(), b"keep");
+        assert!(!other.exists());
+        assert!(s.recovery_path().is_none());
+        std::fs::remove_file(taken).unwrap();
+    }
+    assert_eq!(s.save_backup_as(path.clone()).unwrap(), path);
+    assert!(s.save_backup_as(dir.join("missing/new.bin")).is_err());
+    assert!(s.recovery_path().is_none());
+    assert!(path.exists());
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
+fn one_sector_change(original: &[u8]) -> Plan {
+    let mut target = original.to_vec();
+    target[0x5000] = 0;
+    Plan::new("test".into(), original, target, vec![(0, FLASH_SIZE)], vec![], vec![]).unwrap()
+}
+
+#[test]
+fn manual_export_cannot_be_the_only_backup_when_the_session_is_lost() {
+    let original = vec![0x5A; FLASH_SIZE];
+    let mut s = session(original.clone());
+    let external = s.backup_dir.with_extension("removable");
+    std::fs::create_dir_all(&external).unwrap();
+    s.save_backup_as(external.join("before.bin")).unwrap();
+    let plan = one_sector_change(&original);
+
+    // Even a valid export must not allow an erase without the automatic copy.
+    std::fs::write(&s.backup_dir, b"blocked").unwrap();
+    assert!(matches!(apply(&mut s, &plan), Err(Error::Io(_))));
+    assert!(s.recovery_path().is_none());
+    assert_eq!(s.dev.mem, original);
+    std::fs::remove_file(&s.backup_dir).unwrap();
+
+    // The external drive disappears at erase and USB fails on programming.
+    s.dev.disconnect_on_program = true;
+    let dir = s.backup_dir.clone();
+    let result = s.apply(&plan, &mut |event| {
+        if let crate::ops::Event::Erase(_) = event {
+            assert_eq!(std::fs::read_dir(&dir).unwrap().count(), 2);
+            std::fs::remove_dir_all(&external).unwrap();
+        }
+    }, &mut |_| {});
+    assert!(matches!(result, Err(Error::Usb(_))));
+    assert_eq!(s.dev.mem[0x5000], 0xFF);
+    let path = s.recovery_path().unwrap().to_owned();
+    drop(s);
+    assert_eq!(path.parent(), Some(dir.as_path()));
+    assert_eq!(std::fs::read(&path).unwrap(), original);
+    assert!(path.with_extension("json").is_file());
+    crate::ops::check_backup_file(&path, &original).unwrap();
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
+#[test]
+fn save_as_after_failed_verification_preserves_the_original_recovery_pair() {
+    for changed in ["bin", "json"] {
+        let original = vec![0x5A; FLASH_SIZE];
+        let mut s = session(original.clone());
+        let plan = one_sector_change(&original);
+        s.dev.fail_writes = 2;
+        assert!(matches!(apply(&mut s, &plan), Err(Error::Refused(_))));
+        assert_ne!(s.flash, original);
+        let path = s.recovery_path().unwrap().to_owned();
+        let json = std::fs::read(path.with_extension("json")).unwrap();
+
+        let manual = s.save_backup_as(s.backup_dir.join("partial.bin")).unwrap();
+        assert_eq!(std::fs::read(&manual).unwrap(), s.flash);
+        assert_eq!(s.recovery_path(), Some(path.as_path()));
+
+        let file = path.with_extension(changed);
+        let mut bytes = std::fs::read(&file).unwrap();
+        bytes[0] ^= 1;
+        std::fs::write(&file, &bytes).unwrap();
+        apply(&mut s, &plan).unwrap();
+        let replacement = s.recovery_path().unwrap();
+        assert_ne!(replacement, path);
+        assert_eq!(std::fs::read(replacement).unwrap(), original);
+        assert_eq!(std::fs::read(replacement.with_extension("json")).unwrap(), json);
+        assert_eq!(std::fs::read(&file).unwrap(), bytes);
+        std::fs::remove_dir_all(&s.backup_dir).unwrap();
+    }
+}
+
+#[test]
+fn retry_rechecks_the_original_path_after_a_failed_replacement() {
+    let original = vec![0x5A; FLASH_SIZE];
+    let mut s = session(original.clone());
+    let plan = one_sector_change(&original);
+    s.dev.fail_writes = 2;
+    assert!(matches!(apply(&mut s, &plan), Err(Error::Refused(_))));
+    let path = s.recovery_path().unwrap().to_owned();
+    let offline = s.backup_dir.with_extension("offline");
+    std::fs::rename(&s.backup_dir, &offline).unwrap();
+    std::fs::write(&s.backup_dir, b"blocked").unwrap();
+    assert!(matches!(apply(&mut s, &plan), Err(Error::Io(_))));
+    assert_eq!(s.dev.programmed, 2);
+    assert_eq!(s.recovery_path(), Some(path.as_path()));
+
+    std::fs::remove_file(&s.backup_dir).unwrap();
+    std::fs::rename(offline, &s.backup_dir).unwrap();
+    apply(&mut s, &plan).unwrap();
+    assert_eq!(s.recovery_path(), Some(path.as_path()));
+    assert_eq!(std::fs::read(&path).unwrap(), original);
+    assert_eq!(std::fs::read_dir(&s.backup_dir).unwrap().count(), 2);
+    std::fs::remove_dir_all(&s.backup_dir).unwrap();
 }
 
 #[test]
