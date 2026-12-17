@@ -5,9 +5,9 @@
 use crate::controller::{AlertKind, BootSource, Controller, FileKind, Mark, Mode, Phase, PlanKind, Shared, Stage};
 use crate::sectormap::{Region, region_ranges};
 use eframe::egui::{
-    self, Align2, Color32, CornerRadius, FontFamily, FontId, Mesh, Pos2, Rect, Response,
+    self, Align2, Color32, CornerRadius, FontFamily, FontId, Mesh, Pos2, Rect, Response, Role,
     Sense, Shape, Stroke, StrokeKind, TextureHandle, TextureOptions, TextureWrapMode,
-    WidgetInfo, WidgetType, pos2, vec2,
+    WidgetInfo, pos2, vec2,
 };
 use eframe::egui::text::{LayoutJob, TextFormat};
 use std::cell::RefCell;
@@ -159,7 +159,7 @@ fn accessible_control(
     ui: &egui::Ui,
     rect: Rect,
     id: impl Hash + Debug,
-    typ: WidgetType,
+    typ: Role,
     label: impl Into<String>,
     state: ControlState,
     selected: Option<bool>,
@@ -181,12 +181,12 @@ fn accessible_key(
     ui: &egui::Ui,
     rect: Rect,
     id: impl Hash + Debug,
-    typ: WidgetType,
+    typ: Role,
     label: impl Into<String>,
     state: ControlState,
     selected: Option<bool>,
 ) -> Response {
-    let response = ui.interact(rect, ui.id().with(id), if state.enabled { Sense::click() } else { Sense::hover() });
+    let response = ui.interact(rect, ui.scope_id().with(id), if state.enabled { Sense::click() } else { Sense::hover() });
     let label = label.into();
     response.widget_info(|| match selected {
         Some(selected) => WidgetInfo::selected(typ, state.enabled, selected, &label),
@@ -203,9 +203,9 @@ fn accessible_key(
 /// announcements duplicate information already available in the window and
 /// interrupt a screen-reader user's workflow.
 fn accessible_text(ui: &egui::Ui, rect: Rect, id: impl Hash + Debug, text: impl Into<String>) -> Response {
-    let response = ui.interact(rect, ui.id().with(id), Sense::focusable_noninteractive());
+    let response = ui.interact(rect, ui.scope_id().with(id), Sense::focusable_noninteractive());
     let text = text.into();
-    response.widget_info(|| WidgetInfo::labeled(WidgetType::Label, true, &text));
+    response.widget_info(|| WidgetInfo::labeled(Role::Label, true, &text));
     if response.has_focus() {
         ui.painter().rect_stroke(
             rect.expand(3.0),
@@ -228,7 +228,7 @@ fn accessible_readonly_text(
     text: &str,
     font: FontId,
 ) -> Response {
-    let id = ui.id().with(id);
+    let id = ui.scope_id().with(id);
     let mut buffer = text;
     let rows = text.lines().count().max(4);
     let mut layouter = |ui: &egui::Ui, text: &dyn egui::TextBuffer, wrap_width: f32| {
@@ -298,11 +298,11 @@ fn accessible_readonly_text(
 }
 
 fn accessible_progress(ui: &egui::Ui, rect: Rect, value: f32, label: impl Into<String>) {
-    let response = ui.interact(rect, ui.id().with("transfer-progress"), Sense::focusable_noninteractive());
+    let response = ui.interact(rect, ui.scope_id().with("transfer-progress"), Sense::focusable_noninteractive());
     let label = label.into();
     let percent = f64::from(value.clamp(0.0, 1.0) * 100.0);
     response.widget_info(|| {
-        let mut info = WidgetInfo::labeled(WidgetType::ProgressIndicator, true, &label);
+        let mut info = WidgetInfo::labeled(Role::ProgressIndicator, true, &label);
         info.value = Some(percent);
         info
     });
@@ -321,8 +321,8 @@ fn accessible_progress(ui: &egui::Ui, rect: Rect, value: f32, label: impl Into<S
 }
 
 fn accessible_radio_group(ui: &egui::Ui, rect: Rect, id: impl Hash + Debug, label: &str) -> Response {
-    let response = ui.interact(rect, ui.id().with(id), Sense::hover());
-    response.widget_info(|| WidgetInfo::labeled(WidgetType::Label, true, label));
+    let response = ui.interact(rect, ui.scope_id().with(id), Sense::hover());
+    response.widget_info(|| WidgetInfo::labeled(Role::Label, true, label));
     ui.ctx().accesskit_node_builder(response.id, |node| {
         node.set_role(egui::accesskit::Role::RadioGroup);
         node.clear_value();
@@ -363,7 +363,7 @@ fn restore_focus_after_dialog(ui: &egui::Ui, previous: &mut Option<egui::Id>, fa
         .into_iter()
         .flatten()
         .find(focusable)
-        .unwrap_or_else(|| ui.id().with("about"));
+        .unwrap_or_else(|| ui.scope_id().with("about"));
     ui.memory_mut(|memory| memory.request_focus(focus));
 }
 
@@ -536,10 +536,10 @@ impl eframe::App for App {
         }
         let active = !modal && !busy && !picking; // clicks allowed
         let button = |id: &str, label: &str, r: Rect, enabled: bool| {
-            accessible_control(ui, r, id, WidgetType::Button, label, ControlState { enabled, exposed: !modal }, None)
+            accessible_control(ui, r, id, Role::Button, label, ControlState { enabled, exposed: !modal }, None)
         };
         let key_button = |id: &str, label: &str, r: Rect, enabled: bool| {
-            accessible_key(ui, r, id, WidgetType::Button, label, ControlState { enabled, exposed: !modal }, None)
+            accessible_key(ui, r, id, Role::Button, label, ControlState { enabled, exposed: !modal }, None)
         };
 
         // ---- background ----
@@ -708,7 +708,7 @@ impl eframe::App for App {
                 ui,
                 r,
                 format!("op{i}"),
-                WidgetType::RadioButton,
+                Role::RadioButton,
                 label,
                 ControlState { enabled, exposed: !modal },
                 Some(on),
@@ -753,7 +753,7 @@ impl eframe::App for App {
                 ui,
                 br,
                 id,
-                WidgetType::Button,
+                Role::Button,
                 accessible_label,
                 ControlState { enabled: active, exposed: !modal },
                 None,
@@ -830,7 +830,7 @@ impl eframe::App for App {
             }
             (_, Mode::Restore) => {
                 if file_row(&p, "BACKUP FILE", st.file(FileKind::Restore), "CHOOSE FILE", "chooserestore") {
-                    self.picker_opened(ui, ui.id().with("chooserestore"));
+                    self.picker_opened(ui, ui.scope_id().with("chooserestore"));
                     self.ctl.choose_file(FileKind::Restore, rfd::FileDialog::new().set_parent(frame));
                 }
                 let chosen = st.file(FileKind::Restore);
@@ -843,7 +843,7 @@ impl eframe::App for App {
                         ui,
                         r,
                         ("backup", &b.name),
-                        WidgetType::RadioButton,
+                        Role::RadioButton,
                         label,
                         ControlState { enabled: active, exposed: !modal },
                         Some(sel),
@@ -877,7 +877,7 @@ impl eframe::App for App {
             }
             (_, Mode::Firmware) => {
                 if file_row(&p, "FIRMWARE FILE", st.file(FileKind::Firmware), "CHOOSE FILE", "choosefw") {
-                    self.picker_opened(ui, ui.id().with("choosefw"));
+                    self.picker_opened(ui, ui.scope_id().with("choosefw"));
                     self.ctl.choose_file(FileKind::Firmware, rfd::FileDialog::new().set_parent(frame));
                 }
                 p.text(56.0, 743.0, Align2::LEFT_CENTER, "The unit's bootloader is kept. To change it, use FLASH BOOTLOADER.", "plex", 14.0, DIM, 0.0);
@@ -899,7 +899,7 @@ impl eframe::App for App {
                         ui,
                         r,
                         ("boot-source", t),
-                        WidgetType::RadioButton,
+                        Role::RadioButton,
                         t,
                         ControlState { enabled: active, exposed: !modal },
                         Some(selected),
@@ -1460,7 +1460,7 @@ impl App {
                     &choice_ui,
                     r,
                     ("choice", name.as_str()),
-                    WidgetType::RadioButton,
+                    Role::RadioButton,
                     format!("MIDI port {name}"),
                     ControlState { enabled: true, exposed: true },
                     Some(sel),
@@ -1495,7 +1495,7 @@ impl App {
             // the key we recommend: lit
             let primary = matches!(code, 2 | 5 | 9);
             let r = board.r(x, top + h - 78.0, w, 52.0);
-            let typ = if matches!(code, 7 | 8) { WidgetType::Link } else { WidgetType::Button };
+            let typ = if matches!(code, 7 | 8) { Role::Link } else { Role::Button };
             let spoken = if *code == 2 { format!("Write {} sectors", st.plan.as_ref().map(|p| p.count).unwrap_or(0)) } else { label.to_string() };
             let resp = accessible_key(
                 &dialog_ui,
@@ -1578,49 +1578,20 @@ const ICON: &[u8] = if cfg!(target_os = "macos") {
     include_bytes!("../linux/m-flasher.png")
 };
 
-/// Why the window could not open.
-pub struct WindowError {
-    pub error: eframe::Error,
-    /// Windows: the graphics driver's Direct3D 12 error, when WARP was tried after it.
-    pub driver: Option<String>,
-    /// Windows: whether WARP was used, after the driver's failed or chosen.
-    #[cfg_attr(not(windows), allow(dead_code))]
-    pub software: bool,
-}
+#[cfg(any(windows, test))]
+mod graphics;
 
-impl std::fmt::Display for WindowError {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        match &self.driver {
-            Some(driver) => write!(f, "{driver}; with Windows' software Direct3D 12 (WARP): {}", self.error),
-            None => write!(f, "{}", self.error),
-        }
-    }
-}
-
-/// Opens the window and runs until it is closed. Windows: when the graphics
-/// driver's Direct3D 12 fails to open it (#71: "Parent device is lost"), it is
-/// opened again with WARP, Windows' own software Direct3D 12. eframe keeps the
-/// event loop, so this works within the process; the app isn't created before
-/// the device is, so nothing of the first attempt is left running.
-pub fn run() -> Result<(), WindowError> {
+pub fn run() -> Result<(), String> {
     #[cfg(windows)]
-    {
-        let chosen = software_drawing_chosen();
-        match run_with(chosen) {
-            Err(driver @ eframe::Error::Wgpu(_)) if !chosen => {
-                eprintln!("the graphics driver's Direct3D 12 failed ({driver}): drawing with WARP");
-                run_with(true).map_err(|error| WindowError { error, driver: Some(driver.to_string()), software: true })
-            }
-            r => r.map_err(|error| WindowError { error, driver: None, software: chosen }),
-        }
-    }
+    return graphics::run();
+
     #[cfg(not(windows))]
-    run_with(false).map_err(|error| WindowError { error, driver: None, software: false })
+    eframe::run_native("M-Flasher", window_options(), Box::new(|cc| Ok(Box::new(App::new(cc)))))
+        .map_err(|error| error.to_string())
 }
 
-#[cfg_attr(not(windows), allow(unused_variables))]
-fn run_with(software: bool) -> eframe::Result {
-    let options = eframe::NativeOptions {
+fn window_options() -> eframe::NativeOptions {
+    eframe::NativeOptions {
         viewport: egui::ViewportBuilder::default()
             .with_title("M-Flasher")
             // Linux: matches the installed launcher, for the dock's icon
@@ -1629,46 +1600,8 @@ fn run_with(software: bool) -> eframe::Result {
             .with_min_inner_size(vec2(900.0, 600.0))
             // ours (macos/icon.svg), not egui's: the Dock and taskbars show it
             .with_icon(eframe::icon_data::from_png_bytes(ICON).unwrap_or_default()),
-        #[cfg(windows)]
-        wgpu_options: wgpu_options(software),
         ..Default::default()
-    };
-    eframe::run_native("M-Flasher", options, Box::new(|cc| Ok(Box::new(App::new(cc)))))
-}
-
-/// Set to 1: the window is drawn with WARP, Windows' own software Direct3D 12,
-/// from the start, not with the graphics driver's (unset, or 0: only after the
-/// driver's fails).
-#[cfg(windows)]
-const SOFTWARE_DRAWING: &str = "MFLASHER_SOFTWARE_DRAWING";
-
-#[cfg(windows)]
-fn software_drawing_chosen() -> bool {
-    std::env::var(SOFTWARE_DRAWING).is_ok_and(|v| !v.is_empty() && v != "0")
-}
-
-/// Windows: Direct3D 12 (the only backend built in); on a laptop with two
-/// GPUs, the integrated one, which drives the display (a panel needs no more),
-/// or WARP (`software`); and Windows' own shader compiler, so that no
-/// dxcompiler.dll is looked for. The WGPU_* environment variables still override
-/// each.
-#[cfg(windows)]
-fn wgpu_options(software: bool) -> eframe::egui_wgpu::WgpuConfiguration {
-    use eframe::egui_wgpu::{WgpuConfiguration, WgpuSetup, WgpuSetupCreateNew};
-    use eframe::wgpu;
-    let mut setup = WgpuSetupCreateNew::without_display_handle();
-    setup.instance_descriptor.backends = wgpu::Backends::from_env().unwrap_or(wgpu::Backends::DX12);
-    setup.instance_descriptor.backend_options.dx12.shader_compiler =
-        wgpu::Dx12Compiler::from_env().unwrap_or(wgpu::Dx12Compiler::Fxc);
-    setup.power_preference = wgpu::PowerPreference::from_env().unwrap_or(wgpu::PowerPreference::LowPower);
-    if software {
-        // Windows 10 (1709 or newer) and 11 have it, listed as a CPU adapter
-        setup.native_adapter_selector = Some(std::sync::Arc::new(|adapters: &[wgpu::Adapter], _: Option<&wgpu::Surface<'_>>| {
-            adapters.iter().find(|a| a.get_info().device_type == wgpu::DeviceType::Cpu).cloned()
-                .ok_or_else(|| "Windows' software Direct3D 12 (WARP) was not found".to_string())
-        }));
     }
-    WgpuConfiguration { wgpu_setup: WgpuSetup::CreateNew(setup), ..Default::default() }
 }
 
 // ---- drawing helpers (board coordinates, text, keys, icons) ----
@@ -1827,7 +1760,7 @@ fn checkbox(ui: &egui::Ui, p: &Painter, x: f32, y: f32, text: &str, on: bool, st
         ui,
         b.r(x, y - 12.0, 34.0 + w, 24.0),
         text,
-        WidgetType::Checkbox,
+        Role::CheckBox,
         text,
         state,
         Some(on),
@@ -1970,7 +1903,7 @@ mod accessibility_tests {
                     ui,
                     Rect::from_min_size(pos2(10.0, 10.0), vec2(120.0, 30.0)),
                     "test-button",
-                    WidgetType::Button,
+                    Role::Button,
                     "Save full backup",
                     ControlState { enabled: true, exposed: true },
                     None,
@@ -1979,7 +1912,7 @@ mod accessibility_tests {
                     ui,
                     Rect::from_min_size(pos2(10.0, 50.0), vec2(180.0, 30.0)),
                     "test-checkbox",
-                    WidgetType::Checkbox,
+                    Role::CheckBox,
                     "Keep this unit's bootloader",
                     ControlState { enabled: true, exposed: true },
                     Some(true),
@@ -2000,7 +1933,7 @@ mod accessibility_tests {
                     &radio_ui,
                     Rect::from_min_size(pos2(10.0, 90.0), vec2(180.0, 30.0)),
                     "test-radio",
-                    WidgetType::RadioButton,
+                    Role::RadioButton,
                     "MIDI port FM-1",
                     ControlState { enabled: true, exposed: true },
                     Some(true),
@@ -2042,7 +1975,7 @@ mod accessibility_tests {
                     &dialog_ui,
                     Rect::from_min_size(pos2(20.0, 350.0), vec2(120.0, 30.0)),
                     "test-dialog-action",
-                    WidgetType::Button,
+                    Role::Button,
                     "Dialog action",
                     ControlState { enabled: true, exposed: true },
                     None,
@@ -2051,7 +1984,7 @@ mod accessibility_tests {
                     ui,
                     Rect::from_min_size(pos2(10.0, 410.0), vec2(180.0, 30.0)),
                     "test-hidden-background",
-                    WidgetType::Button,
+                    Role::Button,
                     "Hidden background action",
                     ControlState { enabled: false, exposed: false },
                     None,
@@ -2108,7 +2041,7 @@ mod accessibility_tests {
                 ui,
                 Rect::from_min_size(pos2(10.0, 10.0), vec2(120.0, 30.0)),
                 "about",
-                WidgetType::Button,
+                Role::Button,
                 "About M-Flasher",
                 ControlState { enabled: true, exposed: true },
                 None,
@@ -2117,7 +2050,7 @@ mod accessibility_tests {
                 ui,
                 Rect::from_min_size(pos2(10.0, 50.0), vec2(180.0, 30.0)),
                 "focus-opener",
-                WidgetType::Button,
+                Role::Button,
                 "Review and flash",
                 ControlState { enabled: true, exposed: true },
                 None,
@@ -2131,16 +2064,16 @@ mod accessibility_tests {
                 ui,
                 Rect::from_min_size(pos2(10.0, 90.0), vec2(180.0, 30.0)),
                 "selected-operation",
-                WidgetType::RadioButton,
+                Role::RadioButton,
                 "Restore full flash",
                 ControlState { enabled: true, exposed: true },
                 Some(true),
             );
-            let mut missing = Some(egui::Id::new("missing-dialog-opener"));
+            let mut missing = Some(egui::Id::unique("missing-dialog-opener"));
             restore_focus_after_dialog(ui, &mut missing, Some(selected.id));
             assert!(ui.memory(|memory| memory.has_focus(selected.id)));
 
-            let mut missing = Some(egui::Id::new("missing-dialog-opener"));
+            let mut missing = Some(egui::Id::unique("missing-dialog-opener"));
             restore_focus_after_dialog(ui, &mut missing, None);
             assert!(ui.memory(|memory| memory.has_focus(about.id)));
 
@@ -2171,7 +2104,7 @@ mod accessibility_tests {
                     ui,
                     Rect::from_min_size(pos2(160.0, 90.0), vec2(150.0, 40.0)),
                     "write",
-                    WidgetType::Button,
+                    Role::Button,
                     "Write 12 sectors",
                     ControlState { enabled: true, exposed: true },
                     None,

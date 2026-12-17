@@ -65,6 +65,9 @@ flash loader, the m-bootloader builds and the fonts are all inside it.
 
 ## Building
 
+CI updates to stable Rust before building on each platform. To use the
+same toolchain locally, run `rustup update stable`.
+
 ```sh
 cargo build --release          # target/release/m-flasher
 cargo test --release           # FLASHER_TEST_DATA=DIR adds the tests with real flash images

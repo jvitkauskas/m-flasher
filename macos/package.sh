@@ -64,7 +64,7 @@ codesign --display --verbose=2 "$app"
 
 # the disk image: the app, a shortcut to Applications, and the instructions
 # in the background (dmgbuild, from a virtual environment with pinned hashes;
-# Python 3.10 or newer, PYTHON=... to choose; DMGBUILD=dmgbuild==1.6.5 for an
+# Python 3.11 or newer, PYTHON=... to choose; DMGBUILD=dmgbuild==1.6.5 for an
 # older Python, unpinned)
 "${PYTHON:-python3}" -m venv "$out/venv"
 if [ -n "$DMGBUILD" ]; then
