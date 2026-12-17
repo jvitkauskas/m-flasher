@@ -53,21 +53,13 @@ fn main() {
     }
 }
 
-/// A windows-subsystem app has no console to print to: without this, it just
-/// doesn't appear. Rare: Windows draws Direct3D 12 in software without a driver
-/// that has it.
+/// A Windows GUI app has no console. Show the failures from each renderer.
 #[cfg(windows)]
-fn window_error(error: &ui::WindowError) {
+fn window_error(error: &str) {
     use windows_sys::Win32::UI::WindowsAndMessaging::{MB_ICONERROR, MB_OK, MessageBoxW};
     let wide = |s: &str| s.encode_utf16().chain(std::iter::once(0)).collect::<Vec<u16>>();
-    // only where drawing failed, not (say) the window itself
-    let software = if error.software && matches!(error.error, eframe::Error::Wgpu(_)) {
-        " Windows' own software Direct3D 12 (WARP) failed too."
-    } else {
-        ""
-    };
     let text = format!(
-        "Cannot open the window: {error}\n\nIt is drawn with Direct3D 12, which Windows 10 and 11 provide even without a graphics driver that has it.{software}\n\nThe command line works without it: M-Flasher --help"
+        "Cannot open the window.\n\n{error}\n\nPress Ctrl+C to copy this message.\nThe command line works without a window. Run M-Flasher --help."
     );
     // SAFETY: both are valid NUL-terminated strings; no owner window
     unsafe { MessageBoxW(std::ptr::null_mut(), wide(&text).as_ptr(), wide("M-Flasher").as_ptr(), MB_ICONERROR | MB_OK) };

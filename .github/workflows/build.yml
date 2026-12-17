@@ -6,14 +6,17 @@ on:
     tags: ['v*']
   pull_request:
 
+env:
+  RUSTUP_TOOLCHAIN: stable
+
 jobs:
   web:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v7
-      - uses: actions/setup-node@v5
+      - uses: actions/setup-node@v7
         with:
-          node-version: '22'
+          node-version: '26'
       - run: node --test web/test/*.test.mjs
 
   linux:
@@ -28,12 +31,13 @@ jobs:
     runs-on: ${{ matrix.runner }}
     steps:
       - uses: actions/checkout@v7
-      - name: Rust (if the image lacks it)
+      - name: Install rustup if needed
         run: |
-          if ! command -v cargo >/dev/null; then
+          if ! command -v rustup >/dev/null; then
             curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs | sh -s -- -y --profile minimal
             echo "$HOME/.cargo/bin" >> "$GITHUB_PATH"
           fi
+      - run: rustup update stable --no-self-update
       - run: cargo test --release
       - run: cargo build --release
       - name: Package
@@ -50,7 +54,7 @@ jobs:
       - name: Packages (.deb, .rpm)
         env:
           GH_TOKEN: ${{ github.token }}
-          NFPM_VERSION: 2.48.0
+          NFPM_VERSION: 2.49.2
         run: |
           case "${{ matrix.arch }}" in x86_64) pkg=amd64 nfpm=x86_64 ;; aarch64) pkg=arm64 nfpm=arm64 ;; esac
           gh release download "v$NFPM_VERSION" --repo goreleaser/nfpm --pattern "nfpm_${NFPM_VERSION}_Linux_$nfpm.tar.gz" --pattern checksums.txt
@@ -85,7 +89,7 @@ jobs:
     runs-on: ${{ matrix.runner }}
     steps:
       - uses: actions/checkout@v7
-      - uses: actions/download-artifact@v7
+      - uses: actions/download-artifact@v8
         with:
           name: m-flasher-linux-${{ matrix.arch }}-packages
           path: dist
@@ -106,6 +110,7 @@ jobs:
     runs-on: windows-latest
     steps:
       - uses: actions/checkout@v7
+      - run: rustup update stable --no-self-update
       - run: cargo test --release
       - run: cargo build --release
       - name: Stage
@@ -176,6 +181,7 @@ jobs:
     runs-on: macos-15
     steps:
       - uses: actions/checkout@v7
+      - run: rustup update stable --no-self-update
       - run: rustup target add x86_64-apple-darwin
       - run: cargo test --release
       - name: Build for Apple silicon and Intel
@@ -190,7 +196,7 @@ jobs:
           otool -L m-flasher
       - uses: actions/setup-python@v7
         with:
-          python-version: '3.12'
+          python-version: '3.15'
       - name: The signing certificate and the notary key
         # Developer ID: on pushes (branches and tags), where the secrets are set;
         # not on pull requests (no secrets in a fork's), which are signed ad-hoc.
@@ -259,7 +265,7 @@ jobs:
     permissions:
       contents: write
     steps:
-      - uses: actions/download-artifact@v7
+      - uses: actions/download-artifact@v8
         with:
           merge-multiple: true
       - name: Name the files after the version
