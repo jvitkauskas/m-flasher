@@ -1266,6 +1266,74 @@ fn save_as_never_replaces_either_file_or_claims_a_failed_backup() {
 }
 
 #[test]
+fn missing_save_as_drive_requires_a_replacement_before_erase() {
+    let original = vec![0x5A; FLASH_SIZE];
+    let mut s = session(original.clone());
+    let external = s.backup_dir.with_extension("removable");
+    std::fs::create_dir_all(&external).unwrap();
+    s.save_backup_as(external.join("before.bin")).unwrap();
+    std::fs::remove_dir_all(&external).unwrap();
+
+    let mut target = original.clone();
+    target[0x5000] = 0;
+    let plan = Plan::new("test".into(), &original, target, vec![(0, FLASH_SIZE)], vec![], vec![]).unwrap();
+    // Block the default folder too. Even the erase must not happen.
+    std::fs::write(&s.backup_dir, b"blocked").unwrap();
+    assert!(matches!(apply(&mut s, &plan), Err(Error::Io(_))));
+    assert!(s.backup_path.is_none());
+    assert_eq!(s.dev.programmed, 0);
+    assert_eq!(s.dev.mem, original);
+
+    std::fs::remove_file(&s.backup_dir).unwrap();
+    let dir = s.backup_dir.clone();
+    let mut erased = false;
+    s.apply(&plan, &mut |event| {
+        if let crate::ops::Event::Erase(_) = event {
+            let path = std::fs::read_dir(&dir).unwrap().flatten().map(|e| e.path())
+                .find(|p| p.extension().is_some_and(|ext| ext == "bin")).unwrap();
+            assert_eq!(std::fs::read(&path).unwrap(), original);
+            assert!(path.with_extension("json").is_file());
+            erased = true;
+        }
+    }, &mut |_| {}).unwrap();
+    assert!(erased);
+    assert_eq!(s.dev.mem, plan.target);
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
+#[test]
+fn retry_preserves_the_original_backup_when_a_saved_file_changes() {
+    for changed in ["bin", "json"] {
+        let original = vec![0x5A; FLASH_SIZE];
+        let mut s = session(original.clone());
+        let external = s.backup_dir.with_extension("external");
+        std::fs::create_dir_all(&external).unwrap();
+        let path = s.save_backup_as(external.join("before.bin")).unwrap();
+        let json = std::fs::read(path.with_extension("json")).unwrap();
+        let mut target = original.clone();
+        target[0x5000] = 0;
+        let plan = Plan::new("test".into(), &original, target, vec![(0, FLASH_SIZE)], vec![], vec![]).unwrap();
+        s.dev.fail_writes = 2;
+        assert!(matches!(apply(&mut s, &plan), Err(Error::Refused(_))));
+        assert_ne!(s.flash, original);
+        assert!(!s.backup_dir.exists(), "a good manual backup already exists");
+
+        let file = path.with_extension(changed);
+        let mut bytes = std::fs::read(&file).unwrap();
+        bytes[0] ^= 1;
+        std::fs::write(&file, &bytes).unwrap();
+        apply(&mut s, &plan).unwrap();
+        let replacement = s.backup_path.as_ref().unwrap();
+        assert_eq!(replacement.parent(), Some(s.backup_dir.as_path()));
+        assert_eq!(std::fs::read(replacement).unwrap(), original);
+        assert_eq!(std::fs::read(replacement.with_extension("json")).unwrap(), json);
+        assert_eq!(std::fs::read(&file).unwrap(), bytes);
+        std::fs::remove_dir_all(&external).unwrap();
+        std::fs::remove_dir_all(&s.backup_dir).unwrap();
+    }
+}
+
+#[test]
 fn backups_in_the_same_second_keep_both() {
     let dir = std::env::temp_dir().join(format!("mflasher-backups-{}", std::process::id()));
     let mut s = session(vec![0xFF; 0x100000]);

@@ -1384,7 +1384,10 @@ impl App {
         let accessible_body = body.iter().map(|(text, _)| text.as_str()).filter(|text| !text.is_empty()).collect::<Vec<_>>().join(" ");
         // wrapped to the dialog's text width, measured in the font itself
         let fits = |l: &str| p.measure(l, "tech", 16.5, 0.2) <= 690.0;
-        let wrapped: Vec<(String, Color32)> = body.into_iter().flat_map(|(t, c)| wrap(&t, &fits).into_iter().map(move |l| (l, c))).collect();
+        let mut wrapped: Vec<(String, Color32)> = body.into_iter().flat_map(|(t, c)| wrap(&t, &fits).into_iter().map(move |l| (l, c))).collect();
+        if st.alert.is_some() {
+            fit_alert(&mut wrapped);
+        }
         let review = self.dialog == Dialog::Review && st.alert.is_none();
         let h = 150.0 + wrapped.len() as f32 * 27.0 + if review { 66.0 } else { 0.0 }
             + if choices.is_empty() { 0.0 } else { 12.0 + choices.len() as f32 * 30.0 };
@@ -1548,6 +1551,15 @@ impl App {
                 self.dialog = Dialog::None;
             }
         }
+    }
+}
+
+/// Keep OK on the board even for a path thousands of characters long.
+/// Only shorten the painted alert. The accessible text and log keep the full path.
+fn fit_alert(lines: &mut Vec<(String, Color32)>) {
+    const KEEP: usize = 12;
+    if lines.len() > 2 * KEEP + 1 {
+        lines.splice(KEEP..lines.len() - KEEP, [("…".into(), DIM)]);
     }
 }
 
@@ -1898,6 +1910,20 @@ mod accessibility_tests {
         let lines = wrap(path, &fits);
         assert!(lines.iter().all(|l| fits(l)));
         assert_eq!(lines.concat(), path);
+    }
+
+    #[test]
+    fn long_backup_path_keeps_the_filename_and_ok_on_screen() {
+        let path = format!("{}/", "W".repeat(200)).repeat(19) + "backup.bin";
+        let mut lines = vec![("Backup saved:".into(), MINT)];
+        lines.extend(wrap(&path, &|s| s.len() <= 72).into_iter().map(|line| (line, MINT)));
+        let height = |n: usize| 150.0 + n as f32 * 27.0;
+        assert!(height(lines.len()) > H);
+        fit_alert(&mut lines);
+        assert!(height(lines.len()) <= H);
+        assert_eq!(lines[0].0, "Backup saved:");
+        assert!(lines.iter().any(|(s, _)| s == "…"));
+        assert!(lines.last().unwrap().0.ends_with("backup.bin"));
     }
 
     fn node<'a>(nodes: &'a [(egui::accesskit::NodeId, egui::accesskit::Node)], label: &str) -> &'a egui::accesskit::Node {

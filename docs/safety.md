@@ -27,7 +27,11 @@ backup can repair.
 - Installing m-bootloader is refused if the unit's chip key is damaged: it is
   the one part of the boot configuration kept, and firmware installers need it.
 - A full backup is saved before the first write of a session, and the system
-  is made to put it on the disk before anything is erased.
+  is made to put it on the disk before anything is erased. Before reusing a
+  backup, M-Flasher compares the image and metadata with the copy it keeps
+  in memory. If either file is unavailable or changed, it saves that copy
+  again in the default folder. This preserves the original image even when
+  retrying a partially completed write.
 - A backup to restore is checked against the SHA-256 saved with it (in its
   `.json`); one that no longer matches is refused.
 - A choice changed after the plan was made is planned again before anything

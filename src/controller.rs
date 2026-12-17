@@ -901,7 +901,10 @@ impl Controller {
             let mut event = |e: Event| {
                 c.with(|s| {
                     match e {
-                        Event::Backup => s.stage[1] = Stage::Active,
+                        Event::Backup => {
+                            s.backup_saved = None;
+                            s.stage[1] = Stage::Active;
+                        }
                         Event::Erase(a) => {
                             s.stage[1] = Stage::Done;
                             s.stage[2] = Stage::Active;
@@ -949,6 +952,9 @@ impl Controller {
                 let map = sector_map(&u.flash, u.dev.chip_key(), u.board());
                 c.with(|s| {
                     s.backup_saved = saved;
+                    if !have_backup {
+                        s.stage[1] = Stage::Idle;
+                    }
                     s.device = Some(view);
                     s.map = map;
                 });
@@ -961,8 +967,8 @@ impl Controller {
             if result.is_err() && !have_backup {
                 c.log("Nothing was written: the backup that comes first could not be saved.".into());
             } else if result.is_err() {
-                c.log("Nothing is lost: the backup is saved. Choose the same operation again to finish it; only what is \
-                       still missing is written.".into());
+                c.log("Check that you can access the backup. Choose the same operation again to finish writing \
+                       the remaining sectors.".into());
             }
             c.refresh_backups();
             result?;
@@ -1111,12 +1117,13 @@ fn recent_backups(dir: &Path, saved: Option<PathBuf>, n: usize) -> Vec<BackupInf
             }
         }
     }
-    // Include a Save As destination without scanning the user's other folder.
+    v.sort_by_key(|(time, _)| std::cmp::Reverse(*time));
+    // Restore only shows two rows. A removable drive's clock may be behind,
+    // so put this session's custom destination first regardless of its time.
     if let Some(path) = saved.filter(|p| p.parent() != Some(dir))
         && let Ok(time) = path.metadata().and_then(|m| m.modified()) {
-        v.push((time, path));
+        v.insert(0, (time, path));
     }
-    v.sort_by_key(|(time, _)| std::cmp::Reverse(*time));
     v.into_iter().take(n).map(|(t, p)| {
         let json = std::fs::read_to_string(p.with_extension("json")).unwrap_or_default();
         let firmware = json.split("\"firmware\": \"").nth(1).and_then(|r| r.split('"').next()).unwrap_or("").to_string();
@@ -1222,13 +1229,16 @@ mod picker_tests {
         std::fs::create_dir_all(&default).unwrap();
         let saved = root.join("custom.BIN");
         let automatic = default.join("auto.bin");
-        for path in [&saved, &automatic, &root.join("unrelated.bin")] {
+        for path in [&saved, &automatic, &default.join("another.bin"), &root.join("unrelated.bin")] {
             std::fs::write(path, []).unwrap();
         }
-        let list = recent_backups(&default, Some(saved.clone()), 6);
-        assert_eq!(list.len(), 2);
-        assert!(list.iter().any(|b| b.path == saved));
-        assert_eq!(recent_backups(&default, Some(automatic), 6).len(), 1);
+        std::fs::File::options().write(true).open(&saved).unwrap()
+            .set_modified(std::time::UNIX_EPOCH + Duration::from_secs(946684800)).unwrap();
+        let list = recent_backups(&default, Some(saved.clone()), 2);
+        assert_eq!(list[0].path, saved);
+        assert_eq!(list[1].path.parent(), Some(default.as_path()));
+        assert_eq!(recent_backups(&default, Some(saved), 6).len(), 3);
+        assert_eq!(recent_backups(&default, Some(automatic), 6).len(), 2);
         std::fs::remove_dir_all(root).unwrap();
     }
 

@@ -174,8 +174,13 @@ image and identify the unit when restoring. Choose a new name if either file
 already exists.
 
 If you haven't saved a backup in this session, M-Flasher saves one automatically
-before the first write. The **Backups** link opens the default folder,
-`Documents/M-Flasher/backups` in your home folder.
+before the first write. Before each write it checks that both files of an
+existing session backup are still available and unchanged. If either file is
+missing or has changed, M-Flasher saves another copy in the default folder.
+If it can't save the copy, the write stops before erasing any sectors.
+
+The **Backups** link opens the default folder, `Documents/M-Flasher/backups`
+in your home folder.
 
 ## The flash map
 
