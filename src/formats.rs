@@ -450,7 +450,7 @@ const FWSC_BLOCK: usize = 0x30;
 const FWSC_KEEP: usize = 0x2F;
 
 /// An M-VAVE firmware package (.fwsc): a JieLi UFW image with the product
-/// identity woven in. The file is cut into 48-byte blocks; byte 47 of block i
+/// identity woven into the first 20 or more 48-byte blocks. Byte 47 of block i
 /// holds identity character i as (char + i + 1) & 0xFF, 0x7D once the identity
 /// has ended. Without those bytes: a 64-byte header (CRC16 of bytes 2..63,
 /// CRC16 of the file list, total size, file count) and the file list (80 bytes
@@ -488,12 +488,17 @@ impl Package {
         if raw.len() < 0x1000 {
             return Err(bad());
         }
-        let mut n = 0;
-        while n < 20 || raw[n * FWSC_BLOCK + FWSC_KEEP] == 0x7D {
-            n += 1;
-            if (n + 1) * FWSC_BLOCK > raw.len() {
-                return Err(bad());
-            }
+        // Only the first marker interrupts the 64-byte header. Its image size
+        // excludes all markers. At block 21 we could still be reading the
+        // identity (#95), or 0x7D could already be part of the image.
+        let head = enc(&[&raw[..FWSC_KEEP], &raw[FWSC_BLOCK..0x41]].concat(), 0xFFFF);
+        if crc16(&head[2..]) != u16le(&head, 0) {
+            return err("not a firmware package, or a damaged one (header CRC)");
+        }
+        let size = u32le(&head, 4) as usize;
+        let n = raw.len().checked_sub(size).ok_or_else(bad)?;
+        if n < 20 || n > raw.len() / FWSC_BLOCK {
+            return Err(bad());
         }
         let mut identity = String::new();
         for i in 0..n {
@@ -501,17 +506,13 @@ impl Package {
             if m == 0x7D {
                 break;
             }
-            identity.push(m.wrapping_sub(i as u8 + 1) as char);
+            identity.push(m.wrapping_sub((i + 1) as u8) as char);
         }
-        let mut image = Vec::with_capacity(raw.len());
+        let mut image = Vec::with_capacity(size);
         for i in 0..n {
             image.extend_from_slice(&raw[i * FWSC_BLOCK..i * FWSC_BLOCK + FWSC_KEEP]);
         }
         image.extend_from_slice(&raw[n * FWSC_BLOCK..]);
-        let head = enc(&image[..0x40], 0xFFFF);
-        if crc16(&head[2..]) != u16le(&head, 0) {
-            return err("not a firmware package, or a damaged one (header CRC)");
-        }
         let count = u16le(&head, 8) as usize;
         if 0x40 + 0x50 * count > image.len() {
             return err("damaged firmware package (file list)");

@@ -198,22 +198,25 @@ export const RESOURCE_TYPE = 101;
 export function parsePackage(raw) {
   const bad = () => new Error("not a firmware package (.fwsc)");
   if (raw.length < 0x1000) throw bad();
-  let blocks = 0;
-  while (blocks < 20 || raw[blocks * FWSC_BLOCK + FWSC_KEEP] === FWSC_SENTINEL) {
-    blocks++;
-    if ((blocks + 1) * FWSC_BLOCK > raw.length) throw bad();
-  }
+  // Only the first marker interrupts the 64-byte header. Its image size
+  // excludes all markers, even when the identity runs past block 20 (#95).
+  const header = new Uint8Array(0x40);
+  header.set(raw.subarray(0, FWSC_KEEP));
+  header.set(raw.subarray(FWSC_BLOCK, 0x41), FWSC_KEEP);
+  const head = enc(header, 0xffff);
+  if (crc16(head.subarray(2)) !== u16(head, 0)) throw new Error("not a firmware package, or a damaged one (header CRC)");
+  const size = u32(head, 4);
+  const blocks = raw.length - size;
+  if (blocks < 20 || blocks * FWSC_BLOCK > raw.length) throw bad();
   let identity = "";
   for (let i = 0; i < blocks; i++) {
     const m = raw[i * FWSC_BLOCK + FWSC_KEEP];
     if (m === FWSC_SENTINEL) break;
     identity += String.fromCharCode((m - (i + 1)) & 0xff);
   }
-  const image = new Uint8Array(raw.length - blocks);
+  const image = new Uint8Array(size);
   for (let i = 0; i < blocks; i++) image.set(raw.subarray(i * FWSC_BLOCK, i * FWSC_BLOCK + FWSC_KEEP), i * FWSC_KEEP);
   image.set(raw.subarray(blocks * FWSC_BLOCK), blocks * FWSC_KEEP);
-  const head = enc(image.subarray(0, 0x40), 0xffff);
-  if (crc16(head.subarray(2)) !== u16(head, 0)) throw new Error("not a firmware package, or a damaged one (header CRC)");
   const count = u16(head, 8);
   if (0x40 + 0x50 * count > image.length) throw new Error("damaged firmware package (file list)");
   const list = image.subarray(0x40, 0x40 + 0x50 * count);

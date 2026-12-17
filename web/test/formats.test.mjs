@@ -131,6 +131,7 @@ function fwsc(identity, flash, more = [], before = []) {
   });
   const head = new Uint8Array(0x40);
   le(head, 2, f.crc16(list), 2);
+  le(head, 4, off, 4);
   le(head, 8, files.length, 2);
   le(head, 0, f.crc16(head.subarray(2)), 2);
   const image = new Uint8Array(off);
@@ -139,15 +140,28 @@ function fwsc(identity, flash, more = [], before = []) {
   let at = 0x40 + list.length;
   for (const file of files) { image.set(file.data, at); at += file.data.length; }
   const raw = [];
-  for (let i = 0; i < 20; i++) {
+  const blocks = identity.length > 20 ? 36 : 20;
+  for (let i = 0; i < blocks; i++) {
     raw.push(...image.subarray(i * 47, (i + 1) * 47));
     raw.push(i < identity.length ? (identity.charCodeAt(i) + i + 1) & 0xff : 0x7d);
   }
-  const out = new Uint8Array(raw.length + image.length - 20 * 47);
+  const out = new Uint8Array(image.length + blocks);
   out.set(raw);
-  out.set(image.subarray(20 * 47), raw.length);
+  out.set(image.subarray(blocks * 47), raw.length);
   return out;
 }
+
+test("the image size distinguishes a long identity (#95) from 0x7d in the flash image", () => {
+  for (const identity of ["SMK-37 Elite_49010004", "FM-1_015"]) {
+    const flash = new Uint8Array(0x5000).fill(0x7d);
+    const raw = fwsc(identity, flash);
+    const pkg = f.parsePackage(raw);
+    assert.equal(pkg.identity, identity);
+    assert.deepEqual(f.packageFlash(pkg), flash);
+    raw[raw.length - 1] ^= 1;
+    assert.throws(() => f.packageFlash(f.parsePackage(raw)), /flash.bin CRC/);
+  }
+});
 
 test("a package's resources go where they say, only into declared data regions", { skip: !need("fm1-015.fwsc") && "no test data" }, () => {
   const pkgFlash = f.packageFlash(f.parsePackage(need("fm1-015.fwsc")));
