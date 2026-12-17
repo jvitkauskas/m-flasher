@@ -233,6 +233,7 @@ fn package_files(identity: &str, files: &[(u16, u32, &str, &[u8])]) -> Vec<u8> {
     }
     let mut head = [0u8; 0x40];
     head[2..4].copy_from_slice(&crc16(&list).to_le_bytes());
+    head[4..8].copy_from_slice(&(off as u32).to_le_bytes());
     head[8..10].copy_from_slice(&(files.len() as u16).to_le_bytes());
     let crc = crc16(&head[2..]);
     head[..2].copy_from_slice(&crc.to_le_bytes());
@@ -242,12 +243,28 @@ fn package_files(identity: &str, files: &[(u16, u32, &str, &[u8])]) -> Vec<u8> {
         image.extend_from_slice(data);
     }
     let mut raw = vec![];
-    for i in 0..20 {
+    let blocks = if identity.len() > 20 { 36 } else { 20 };
+    for i in 0..blocks {
         raw.extend_from_slice(&image[i * 47..(i + 1) * 47]);
         raw.push(identity.as_bytes().get(i).map_or(0x7D, |c| c + i as u8 + 1));
     }
-    raw.extend_from_slice(&image[20 * 47..]);
+    raw.extend_from_slice(&image[blocks * 47..]);
     raw
+}
+
+#[test]
+fn package_marker_count_comes_from_the_image_size() {
+    // InfeKt (#95) still has an identity character at marker 21. In a
+    // shorter package the same byte can be 0x7D in the flash image itself.
+    for identity in ["SMK-37 Elite_49010004", "FM-1_015"] {
+        let flash = vec![0x7D; 0x5000];
+        let mut raw = package(identity, &flash);
+        let pkg = Package::parse(&raw).unwrap();
+        assert_eq!(pkg.identity, identity);
+        assert_eq!(pkg.flash, flash);
+        *raw.last_mut().unwrap() ^= 1;
+        assert!(matches!(Package::parse(&raw), Err(e) if e.0.contains("flash.bin CRC")));
+    }
 }
 
 /// A session on a unit holding `flash`, with the FM-1's flash chip.
