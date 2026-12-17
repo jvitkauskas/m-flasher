@@ -18,14 +18,15 @@ Pro / Elite, and install m-bootloader.
 3. Start with "Back up the whole flash". Backups go to
    Documents\M-Flasher\backups.
 
-If Direct3D 12 fails at startup, M-Flasher tries Windows' software
+If Direct3D 12 returns an error at startup, M-Flasher tries Windows' software
 renderer (WARP), then OpenGL. To use only WARP, set the environment
 variable MFLASHER_SOFTWARE_DRAWING to 1. Remove it or set it to 0 to
 restore automatic selection.
 
 If a fallback opens the window, the operation log shows what failed and
-which renderer worked. Use COPY to share the log. If no window opens,
-press Ctrl+C in the error dialog to copy the details.
+which renderer worked. Use COPY to share the log. If the graphics library
+panics during startup, M-Flasher shows the error and exits without trying
+another renderer. Press Ctrl+C in the error dialog to copy the details.
 
 To check whether wgpu's indirect call validation prevents startup, run
 this once in Command Prompt from the extracted folder:

@@ -46,8 +46,40 @@ fn try_renderers(
 
 // wgpu logs the failing DX12 call or shader error before returning the
 // generic "Parent device is lost". Keep just the startup errors in memory.
-#[cfg(windows)]
 struct GraphicsLog(std::sync::Mutex<Vec<String>>);
+
+static LOG: GraphicsLog = GraphicsLog(std::sync::Mutex::new(Vec::new()));
+
+impl GraphicsLog {
+    fn panic_message(&self, backend: Backend, failures: &[String], info: impl std::fmt::Display) -> String {
+        let mut message = format!("{} failed during startup: {info}", backend.name());
+        // A panic can happen while logging. Never block the panic hook on
+        // this lock or panic again if it was poisoned.
+        if let Ok(details) = self.0.try_lock() {
+            for detail in details.iter() {
+                message.push('\n');
+                message.push_str(detail);
+            }
+        }
+        for failure in failures {
+            message.push_str("\n\n");
+            message.push_str(failure);
+        }
+        message
+    }
+}
+
+// wgpu can panic in Surface::configure before eframe returns a Result.
+// The release build aborts, so this is our last chance to show the error.
+// Only replace the panic hook while the renderer is starting.
+fn startup_hook(backend: Backend, failures: &[String], show: fn(&str)) -> impl FnOnce() {
+    let previous = std::panic::take_hook();
+    let history = failures.to_vec();
+    std::panic::set_hook(Box::new(move |info| {
+        show(&LOG.panic_message(backend, &history, info));
+    }));
+    move || std::panic::set_hook(previous)
+}
 
 #[cfg(windows)]
 impl log::Log for GraphicsLog {
@@ -69,7 +101,6 @@ impl log::Log for GraphicsLog {
 
 #[cfg(windows)]
 pub(super) fn run() -> Result<(), String> {
-    static LOG: GraphicsLog = GraphicsLog(std::sync::Mutex::new(Vec::new()));
     let logging = log::set_logger(&LOG).is_ok();
     let software = std::env::var("MFLASHER_SOFTWARE_DRAWING").is_ok_and(|v| !v.is_empty() && v != "0");
 
@@ -87,9 +118,11 @@ pub(super) fn run() -> Result<(), String> {
         if logging {
             log::set_max_level(log::LevelFilter::Error);
         }
-        let mut started = false;
+        let mut startup = Some(startup_hook(backend, failures, crate::window_error));
         let result = eframe::run_native("M-Flasher", options, Box::new(|cc| {
-            started = true;
+            if let Some(restore) = startup.take() {
+                restore();
+            }
             if logging {
                 log::set_max_level(log::LevelFilter::Off);
             }
@@ -106,6 +139,11 @@ pub(super) fn run() -> Result<(), String> {
             }
             Ok(Box::new(app))
         }));
+        // If the app creator never ran, restore the hook before retrying.
+        let started = startup.is_none();
+        if let Some(restore) = startup {
+            restore();
+        }
         result.map_err(|error| {
             let mut message = error.to_string();
             for detail in LOG.0.lock().unwrap().drain(..) {
@@ -141,7 +179,43 @@ fn wgpu_options(software: bool) -> eframe::egui_wgpu::WgpuConfiguration {
 
 #[cfg(test)]
 mod tests {
-    use super::{Backend::*, Failure, try_renderers};
+    use super::{Backend::*, Failure, GraphicsLog, LOG, startup_hook, try_renderers};
+
+    #[test]
+    fn startup_panic_reports_the_renderer_and_restores_the_hook() {
+        // Panic hooks are process-wide. Keep the simulated failure away from
+        // tests running in parallel and never open a real Windows dialog.
+        const CHILD: &str = "MFLASHER_TEST_STARTUP_PANIC";
+        if std::env::var_os(CHILD).is_none() {
+            let result = std::process::Command::new(std::env::current_exe().unwrap())
+                .arg("startup_panic_reports_the_renderer_and_restores_the_hook")
+                .env(CHILD, "1").output().unwrap();
+            assert!(result.status.success(), "{}", String::from_utf8_lossy(&result.stdout));
+            return;
+        }
+
+        static REPORT: std::sync::Mutex<String> = std::sync::Mutex::new(String::new());
+        LOG.0.lock().unwrap().push("DXGI failure".into());
+        let failures = ["Direct3D 12 failed: device lost".into()];
+        let restore = startup_hook(Warp, &failures, |message| {
+            *REPORT.lock().unwrap() = message.to_owned();
+        });
+        let _ = std::panic::catch_unwind(|| panic!("Surface::configure"));
+        restore();
+        let _ = std::panic::catch_unwind(|| panic!("after startup"));
+        let report = REPORT.lock().unwrap();
+        assert!(report.contains("WARP") && report.contains("Surface::configure"));
+        assert!(report.contains("DXGI failure") && report.contains("Direct3D 12 failed: device lost"));
+        assert!(!report.contains("after startup"));
+    }
+
+    #[test]
+    fn startup_panic_does_not_wait_for_the_graphics_log() {
+        let log = GraphicsLog(std::sync::Mutex::new(Vec::new()));
+        let _lock = log.0.lock().unwrap();
+        let report = log.panic_message(OpenGl, &[], "no context");
+        assert!(report.contains("OpenGL") && report.contains("no context"));
+    }
 
     fn lost() -> Failure {
         Failure { message: "Parent device is lost".into(), retry: true }
