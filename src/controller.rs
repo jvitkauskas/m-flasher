@@ -134,7 +134,10 @@ pub struct Shared {
     pub log: Vec<String>,
     pub backups: Vec<BackupInfo>,
     pub backup_dir: PathBuf,
-    pub backup_saved: Option<PathBuf>,
+    /// Last Save As destination for the completion message and Restore.
+    pub manual_backup: Option<PathBuf>,
+    /// Automatic backup checked before the last write attempt.
+    pub recovery_name: Option<String>,
     pub open_version: String,
     // the user's choices
     pub mode: Mode,
@@ -164,8 +167,13 @@ fn file_key(k: FileKind) -> &'static str {
 }
 
 impl Shared {
-    pub fn backup_name(&self) -> Option<String> {
-        self.backup_saved.as_ref()?.file_name().map(|n| n.to_string_lossy().into_owned())
+    pub fn manual_backup_name(&self) -> Option<String> {
+        self.manual_backup.as_ref()?.file_name().map(|n| n.to_string_lossy().into_owned())
+    }
+
+    fn backup_stage(&self) -> Stage {
+        let saved = if self.mode == Mode::Backup { self.manual_backup.is_some() } else { self.recovery_name.is_some() };
+        if saved { Stage::Done } else { Stage::Idle }
     }
 
     pub fn file_path(&self, k: FileKind) -> Option<&Path> {
@@ -250,7 +258,8 @@ impl Controller {
                 log: vec![],
                 backups: vec![],
                 backup_dir,
-                backup_saved: None,
+                manual_backup: None,
+                recovery_name: None,
                 open_version: open_version.clone(),
                 mode: Mode::Firmware,
                 files: HashMap::new(),
@@ -493,7 +502,8 @@ impl Controller {
             s.map = vec![Region::Free; 256];
             s.stage = [Stage::Idle; 4];
             s.pct = 0.0;
-            s.backup_saved = None;
+            s.manual_backup = None;
+            s.recovery_name = None;
             s.suggest_boot = None;
         });
     }
@@ -687,7 +697,10 @@ impl Controller {
     fn replan(&self) {
         if self.unit.lock().map(|u| u.is_some()).unwrap_or(false) {
             self.work("planning", |c| {
-                c.with(|s| if s.phase == Phase::Done { s.phase = Phase::Ready });
+                c.with(|s| {
+                    if s.phase == Phase::Done { s.phase = Phase::Ready; }
+                    s.stage[1] = s.backup_stage();
+                });
                 c.replan_now();
                 Ok(())
             });
@@ -852,18 +865,18 @@ impl Controller {
                 .map_err(|_| Error::Io("The backup dialog failed to open.".into()))??;
             drop(claim);
             let Some(path) = picked else { return Ok(()) };
-            let mut g = c.unit.lock().unwrap();
-            let u = g.as_mut().ok_or_else(|| Error::Refused("no unit connected".into()))?;
+            let g = c.unit.lock().unwrap();
+            let u = g.as_ref().ok_or_else(|| Error::Refused("no unit connected".into()))?;
             c.with(|s| {
                 s.phase = Phase::Working;
                 s.stage[1] = Stage::Active;
             });
             let path = u.save_backup_as(path).inspect_err(|_| {
-                c.with(|s| s.stage[1] = if s.backup_saved.is_some() { Stage::Done } else { Stage::Idle });
+                c.with(|s| s.stage[1] = s.backup_stage());
             })?;
             drop(g);
             c.log(format!("Backup saved: {}", path.display()));
-            c.with(|s| s.backup_saved = Some(path.clone()));
+            c.with(|s| s.manual_backup = Some(path.clone()));
             c.refresh_backups();
             c.with(|s| {
                 s.phase = Phase::Done;
@@ -893,19 +906,21 @@ impl Controller {
             c.with(|s| {
                 s.phase = Phase::Working;
                 s.alert = None;
-                s.stage = [Stage::Done, if s.backup_saved.is_some() { Stage::Done } else { Stage::Idle }, Stage::Idle, Stage::Idle];
+                s.stage = [Stage::Done, s.backup_stage(), Stage::Idle, Stage::Idle];
                 s.pct = 0.0;
                 s.cur = None;
             });
             let mut run = 0usize;
+            let mut erase_started = false;
             let mut event = |e: Event| {
                 c.with(|s| {
                     match e {
                         Event::Backup => {
-                            s.backup_saved = None;
+                            s.recovery_name = None;
                             s.stage[1] = Stage::Active;
                         }
                         Event::Erase(a) => {
+                            erase_started = true;
                             s.stage[1] = Stage::Done;
                             s.stage[2] = Stage::Active;
                             s.stage[3] = Stage::Idle;
@@ -941,18 +956,19 @@ impl Controller {
                 });
             };
             let mut log_lines = vec![];
-            let have_backup;
             let result = {
                 let mut g = c.unit.lock().unwrap();
                 let u = g.as_mut().ok_or_else(|| Error::Refused("no unit connected".into()))?;
                 let r = u.apply(&plan, &mut event, &mut |m| log_lines.push(m));
-                have_backup = u.backup_path.is_some();
-                let saved = u.backup_path.clone();
                 let view = device_view(u);
                 let map = sector_map(&u.flash, u.dev.chip_key(), u.board());
                 c.with(|s| {
-                    s.backup_saved = saved;
-                    if !have_backup {
+                    // A failed replacement retains the previous recovery path
+                    // for retry, but that pair has not been verified this time.
+                    if erase_started {
+                        s.recovery_name = u.recovery_path().and_then(Path::file_name)
+                            .map(|n| n.to_string_lossy().into_owned());
+                    } else {
                         s.stage[1] = Stage::Idle;
                     }
                     s.device = Some(view);
@@ -964,8 +980,8 @@ impl Controller {
                 c.log(m);
             }
             c.log_retries();
-            if result.is_err() && !have_backup {
-                c.log("Nothing was written: the backup that comes first could not be saved.".into());
+            if result.is_err() && !erase_started {
+                c.log("The recovery backup could not be saved. No sectors were erased in this attempt.".into());
             } else if result.is_err() {
                 c.log("Check that you can access the backup. Choose the same operation again to finish writing \
                        the remaining sectors.".into());
@@ -1039,7 +1055,7 @@ impl Controller {
     fn refresh_backups(&self) {
         let (dir, saved) = {
             let s = self.shared.lock().unwrap();
-            (s.backup_dir.clone(), s.backup_saved.clone())
+            (s.backup_dir.clone(), s.manual_backup.clone())
         };
         let list = recent_backups(&dir, saved, 6);
         self.with(|s| s.backups = list);
@@ -1176,12 +1192,29 @@ mod picker_tests {
     }
 
     #[test]
+    fn backup_progress_distinguishes_manual_exports_from_recovery() {
+        let c = Controller::idle(egui::Context::default());
+        let mut s = c.snapshot();
+        s.mode = Mode::Backup;
+        s.manual_backup = Some(PathBuf::from("export.bin"));
+        assert_eq!(s.backup_stage(), Stage::Done);
+        s.mode = Mode::Firmware;
+        assert_eq!(s.backup_stage(), Stage::Idle);
+        s.recovery_name = Some("original.bin".into());
+        assert_eq!(s.backup_stage(), Stage::Done);
+        assert_eq!(s.manual_backup_name().as_deref(), Some("export.bin"));
+        s.manual_backup = None;
+        s.mode = Mode::Backup;
+        assert_eq!(s.backup_stage(), Stage::Idle);
+    }
+
+    #[test]
     fn cancelling_save_as_keeps_the_session_and_releases_the_picker() {
         let c = Controller::idle(egui::Context::default());
         c.with(|s| {
             s.mode = Mode::Backup;
             s.phase = Phase::Ready;
-            s.backup_saved = Some(PathBuf::from("earlier.bin"));
+            s.manual_backup = Some(PathBuf::from("earlier.bin"));
             s.stage[1] = Stage::Done;
         });
         let (opened, wait) = mpsc::channel();
@@ -1205,7 +1238,7 @@ mod picker_tests {
         assert!(!s.picking && s.alert.is_none());
         assert_eq!(s.phase, Phase::Ready);
         assert_eq!(s.stage[1], Stage::Done);
-        assert_eq!(s.backup_name().as_deref(), Some("earlier.bin"));
+        assert_eq!(s.manual_backup_name().as_deref(), Some("earlier.bin"));
     }
 
     #[test]
@@ -1219,7 +1252,7 @@ mod picker_tests {
         wait_closed(&c);
         let s = c.snapshot();
         assert!(matches!(s.alert, Some((AlertKind::Error, _))));
-        assert!(s.backup_saved.is_none());
+        assert!(s.manual_backup.is_none());
     }
 
     #[test]

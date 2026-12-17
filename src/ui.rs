@@ -437,7 +437,7 @@ fn prompt(s: &Shared) -> String {
             let verb = if s.stage[3] == Stage::Active { "VERIFYING" } else { "WRITING" };
             format!("{verb} 0x{:05X} · {n_done} / {total} · DO NOT SWITCH OFF", s.cur.unwrap_or(0))
         }
-        (Some(_), Phase::Done) if s.mode == Mode::Backup => format!("BACKUP SAVED · {}", s.backup_name().unwrap_or_default()),
+        (Some(_), Phase::Done) if s.mode == Mode::Backup => format!("BACKUP SAVED · {}", s.manual_backup_name().unwrap_or_default()),
         (Some(_), Phase::Done) => format!("DONE · {} SECTORS VERIFIED · SWITCH OFF AND ON", s.plan.as_ref().map(|p| p.count).unwrap_or(0)),
         (Some(_), _) => match &s.plan {
             None => "CHOOSE AN OPERATION BELOW".into(),
@@ -762,8 +762,8 @@ impl eframe::App for App {
             p.text(801.0, 674.0, Align2::CENTER_CENTER, button, "cond", 18.0, KEYINK, 1.6);
             response.clicked()
         };
-        let auto_line = match st.backup_name() {
-            Some(n) => format!("SESSION BACKUP · {n}"),
+        let auto_line = match st.recovery_name.as_deref() {
+            Some(n) => format!("RECOVERY BACKUP · {n}"),
             None => "AUTO BACKUP BEFORE THE FIRST WRITE".into(),
         };
         match (dev, st.mode) {
@@ -1324,9 +1324,9 @@ impl App {
                     let mut b = vec![(format!("{}: writes {} sectors ({} KiB): {}", plan.title, plan.count, plan.count * 4, plan.ranges), INK)];
                     b.extend(plan.notes.iter().filter(|n| !n.starts_with("Installs ")).map(|n| (n.clone(), INK)));
                     b.extend(plan.warnings.iter().map(|w| (format!("⚠ {w}"), WARN)));
-                    b.push((match st.backup_name() {
-                        Some(n) => format!("Backup of this session: {n}; everything written is read back and verified."),
-                        None => "A full backup of the unit is saved first; everything written is read back and verified.".into(),
+                    b.push((match st.recovery_name.as_deref() {
+                        Some(n) => format!("Recovery backup: {n}. Everything written is read back and verified."),
+                        None => "A recovery backup is saved in the default folder first. Everything written is read back and verified.".into(),
                     }, MINT));
                     b.push(("Do not unplug or switch off the unit while it writes.".into(), BAD));
                     ("REVIEW", b, vec![("CANCEL", 0), ("WRITE", 2)])

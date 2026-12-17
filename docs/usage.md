@@ -173,10 +173,13 @@ Keep the `.bin` and its matching `.json` together so M-Flasher can check the
 image and identify the unit when restoring. Choose a new name if either file
 already exists.
 
-If you haven't saved a backup in this session, M-Flasher saves one automatically
-before the first write. Before each write it checks that both files of an
-existing session backup are still available and unchanged. If either file is
-missing or has changed, M-Flasher saves another copy in the default folder.
+Before the first write of each session, M-Flasher automatically saves a
+separate recovery backup in the default folder, even if you have already used
+**Save full backup…**. If a write fails, a manual backup saves the current,
+possibly incomplete image. The recovery backup keeps the original image.
+
+Before each later write, M-Flasher checks both recovery files. If either is
+unavailable or has changed, it saves another copy of the original pair.
 If it can't save the copy, the write stops before erasing any sectors.
 
 The **Backups** link opens the default folder, `Documents/M-Flasher/backups`

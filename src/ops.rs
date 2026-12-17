@@ -140,10 +140,8 @@ pub struct Session<F: Flash> {
     pub flash: Vec<u8>,
     pub analysis: Analysis,
     pub backup_dir: PathBuf,
-    pub backup_path: Option<PathBuf>,
-    // Keep the saved image even if the drive disappears after a partial
-    // write. At that point self.flash cannot recreate the original backup.
-    recovery: Option<Backup>,
+    // Only the pre-write check can establish or replace the recovery pair.
+    recovery: Option<Recovery>,
     pub board_override: Option<&'static Board>,
     /// The flash chip's factory-unique ID (our loader only): which unit this is.
     pub unit_id: Option<String>,
@@ -200,7 +198,7 @@ impl<F: Flash> Session<F> {
         }
         let analysis = Analysis::new(&a, Some(dev.flash_id()), dev.chip_key());
         let unit_id = dev.unique_id();
-        Ok(Session { dev, flash: a, analysis, backup_dir, backup_path: None, recovery: None, board_override: None, unit_id, display: false })
+        Ok(Session { dev, flash: a, analysis, backup_dir, recovery: None, board_override: None, unit_id, display: false })
     }
 
     pub fn board(&self) -> Option<&'static Board> {
@@ -262,43 +260,21 @@ impl<F: Flash> Session<F> {
         format!("{model}-{}", chrono::Local::now().format("%Y%m%d-%H%M%S"))
     }
 
-    /// Automatic and command-line backups choose a free name in the given folder.
-    pub fn save_backup(&mut self, dir: Option<&Path>) -> Result<PathBuf, Error> {
-        let backup = self.snapshot();
-        let path = self.save_in(dir.unwrap_or(&self.backup_dir), &backup)?;
-        self.recovery = Some(backup);
-        self.backup_path = Some(path.clone());
-        Ok(path)
-    }
-
-    fn save_in(&self, dir: &Path, backup: &Backup) -> Result<PathBuf, Error> {
-        create_dirs(dir).map_err(|e| Error::Io(format!("cannot create {}: {e}", dir.display())))?;
-        let stem = self.backup_stem();
-        let mut path = dir.join(format!("{stem}.bin"));
-        let mut suffix = 2;
-        loop {
-            if let Some(files) = create_backup_files(&path)? {
-                backup.write(&path, files)?;
-                return Ok(path);
-            }
-            path = dir.join(format!("{stem}-{suffix}.bin"));
-            suffix += 1;
-        }
+    /// The CLI backup command exports the current image to a free filename.
+    pub fn save_backup(&self, dir: Option<&Path>) -> Result<PathBuf, Error> {
+        self.snapshot().save_in(dir.unwrap_or(&self.backup_dir), &self.backup_stem())
     }
 
     /// The Save As dialog chose this exact name. Some systems append the
     /// extension themselves. Keep dots in names such as "before 1.0.4".
-    pub fn save_backup_as(&mut self, mut path: PathBuf) -> Result<PathBuf, Error> {
+    pub fn save_backup_as(&self, mut path: PathBuf) -> Result<PathBuf, Error> {
         if !path.extension().is_some_and(|ext| ext.eq_ignore_ascii_case("bin")) {
             path.add_extension("bin");
         }
         let Some(files) = create_backup_files(&path)? else {
             return refuse(format!("{} or its .json already exists. Choose a new backup name.", path.display()));
         };
-        let backup = self.snapshot();
-        backup.write(&path, files)?;
-        self.recovery = Some(backup);
-        self.backup_path = Some(path.clone());
+        self.snapshot().write(&path, files)?;
         Ok(path)
     }
 
@@ -314,24 +290,30 @@ impl<F: Flash> Session<F> {
         Backup { image: self.flash.clone(), json }
     }
 
-    /// Check the pair on disk before each write, including a retry after a
-    /// failed write. A remembered filename alone cannot protect the unit.
+    pub fn recovery_path(&self) -> Option<&Path> {
+        self.recovery.as_ref().map(|r| r.path.as_path())
+    }
+
+    /// The automatic copy must survive losing both the manual export's
+    /// drive and the USB session. Always use the configured backup folder.
     fn ensure_backup(&mut self, event: &mut dyn FnMut(Event), log: &mut dyn FnMut(String)) -> Result<(), Error> {
-        let path = if let Some(backup) = &self.recovery {
-            if let Some(path) = &self.backup_path && backup.matches(path) {
+        let stem = self.backup_stem();
+        let recovery = if let Some(recovery) = &mut self.recovery {
+            if recovery.backup.matches(&recovery.path) {
                 return Ok(());
             }
-            self.backup_path = None;
             event(Event::Backup);
-            log("Session backup unavailable or changed. Saving another copy in the default folder.".into());
-            let path = self.save_in(&self.backup_dir, backup)?;
-            self.backup_path = Some(path.clone());
-            path
+            log("Recovery backup unavailable or changed. Saving another copy.".into());
+            // If saving fails, keep the old path so we can recheck it on retry.
+            recovery.path = recovery.backup.save_in(&self.backup_dir, &stem)?;
+            recovery
         } else {
             event(Event::Backup);
-            self.save_backup(None)?
+            let backup = self.snapshot();
+            let path = backup.save_in(&self.backup_dir, &stem)?;
+            self.recovery.insert(Recovery { backup, path })
         };
-        log(format!("Backup saved: {}", path.display()));
+        log(format!("Backup saved: {}", recovery.path.display()));
         Ok(())
     }
 
@@ -650,7 +632,7 @@ impl<F: Flash> Session<F> {
                     self.flash[a..b].copy_from_slice(&got);
                     return refuse(format!("0x{a:05X}-0x{:05X} does not read back as written. Do not switch the unit off: \
                                            try again, with another cable or port. Your backup: {}",
-                                          b - 1, self.backup_path.as_ref().map(|p| p.display().to_string()).unwrap_or_default()));
+                                          b - 1, self.recovery_path().map(|p| p.display().to_string()).unwrap_or_default()));
                 }
                 attempt += 1;
             }
@@ -671,12 +653,33 @@ impl<F: Flash> Session<F> {
     }
 }
 
+/// The original pair stays together even if a failed write changes the
+/// session's current flash image and the user exports that image separately.
+struct Recovery {
+    backup: Backup,
+    path: PathBuf,
+}
+
 struct Backup {
     image: Vec<u8>,
     json: String,
 }
 
 impl Backup {
+    fn save_in(&self, dir: &Path, stem: &str) -> Result<PathBuf, Error> {
+        create_dirs(dir).map_err(|e| Error::Io(format!("cannot create {}: {e}", dir.display())))?;
+        let mut path = dir.join(format!("{stem}.bin"));
+        let mut suffix = 2;
+        loop {
+            if let Some(files) = create_backup_files(&path)? {
+                self.write(&path, files)?;
+                return Ok(path);
+            }
+            path = dir.join(format!("{stem}-{suffix}.bin"));
+            suffix += 1;
+        }
+    }
+
     fn matches(&self, path: &Path) -> bool {
         let matches = |p: &Path, expected: &[u8]| {
             p.symlink_metadata().is_ok_and(|m| m.is_file() && m.len() == expected.len() as u64)
