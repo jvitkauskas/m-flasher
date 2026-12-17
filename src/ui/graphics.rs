@@ -132,7 +132,7 @@ pub(super) fn run() -> Result<(), String> {
             }
             let diagnostic = std::env::var("WGPU_VALIDATION_INDIRECT_CALL").as_deref() == Ok("0");
             if diagnostic {
-                app.ctl.log("Graphics diagnostic: wgpu indirect call validation disabled".into());
+                app.ctl.log("Graphics diagnostic: WGPU_VALIDATION_INDIRECT_CALL=0 requested for wgpu startup".into());
             }
             if !failures.is_empty() || software || diagnostic {
                 app.ctl.log(format!("Drawing the window with {}", backend.name()));
