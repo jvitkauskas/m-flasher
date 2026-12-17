@@ -165,8 +165,17 @@ unit's boot area differs from the package's, as it does with any m-bootloader.
 The boot area and firmware stay as they were. Restore a backup with M-Flasher
 instead, or install the firmware and then put back the stock bootloader.
 
-Backups go to `Documents/M-Flasher/backups` in your home folder; the
-**Backups** link at the top of the window opens it.
+## Saving a backup
+
+Select **Back up the whole flash**, then **Save full backup…** to choose a
+folder and filename. The suggested name includes the model, date and time.
+Keep the `.bin` and its matching `.json` together so M-Flasher can check the
+image and identify the unit when restoring. Choose a new name if either file
+already exists.
+
+If you haven't saved a backup in this session, M-Flasher saves one automatically
+before the first write. The **Backups** link opens the default folder,
+`Documents/M-Flasher/backups` in your home folder.
 
 ## The flash map
 

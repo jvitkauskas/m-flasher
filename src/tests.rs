@@ -1223,6 +1223,49 @@ fn unit_id_decides_same_unit() {
 }
 
 #[test]
+fn save_as_keeps_the_name_folder_and_restore_metadata() {
+    let mut s = session_with(own(vec![0x5A; FLASH_SIZE], "0123456789ABCDEF"));
+    let dir = s.backup_dir.with_extension("custom");
+    std::fs::create_dir_all(&dir).unwrap();
+    for (chosen, expected) in [("My backup", "My backup.bin"), ("Before 1.0.4", "Before 1.0.4.bin"),
+                               ("鍵盤.bin", "鍵盤.bin"), ("Original.BIN", "Original.BIN")] {
+        let path = s.save_backup_as(dir.join(chosen)).unwrap();
+        assert_eq!(path, dir.join(expected));
+        assert_eq!(s.backup_path.as_ref(), Some(&path));
+        let data = std::fs::read(&path).unwrap();
+        assert_eq!(data, s.flash);
+        assert_eq!(crate::ops::backup_unit_id(&path), s.unit_id);
+        crate::ops::check_backup_file(&path, &data).unwrap();
+        let mut changed = data;
+        changed[0] ^= 1;
+        assert!(crate::ops::check_backup_file(&path, &changed).is_err());
+    }
+    assert!(!s.backup_dir.exists());
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
+#[test]
+fn save_as_never_replaces_either_file_or_claims_a_failed_backup() {
+    let mut s = session(vec![0xFF; FLASH_SIZE]);
+    let dir = s.backup_dir.clone();
+    std::fs::create_dir_all(&dir).unwrap();
+    let path = dir.join("mine.bin");
+    let json = path.with_extension("json");
+    for (taken, other) in [(&path, &json), (&json, &path)] {
+        std::fs::write(taken, b"keep").unwrap();
+        assert!(matches!(s.save_backup_as(path.clone()), Err(Error::Refused(_))));
+        assert_eq!(std::fs::read(taken).unwrap(), b"keep");
+        assert!(!other.exists());
+        assert!(s.backup_path.is_none());
+        std::fs::remove_file(taken).unwrap();
+    }
+    assert_eq!(s.save_backup_as(path.clone()).unwrap(), path);
+    assert!(s.save_backup_as(dir.join("missing/new.bin")).is_err());
+    assert_eq!(s.backup_path, Some(path));
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
+#[test]
 fn backups_in_the_same_second_keep_both() {
     let dir = std::env::temp_dir().join(format!("mflasher-backups-{}", std::process::id()));
     let mut s = session(vec![0xFF; 0x100000]);

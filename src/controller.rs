@@ -134,7 +134,7 @@ pub struct Shared {
     pub log: Vec<String>,
     pub backups: Vec<BackupInfo>,
     pub backup_dir: PathBuf,
-    pub backup_saved: Option<String>,
+    pub backup_saved: Option<PathBuf>,
     pub open_version: String,
     // the user's choices
     pub mode: Mode,
@@ -164,8 +164,16 @@ fn file_key(k: FileKind) -> &'static str {
 }
 
 impl Shared {
+    pub fn backup_name(&self) -> Option<String> {
+        self.backup_saved.as_ref()?.file_name().map(|n| n.to_string_lossy().into_owned())
+    }
+
+    pub fn file_path(&self, k: FileKind) -> Option<&Path> {
+        self.files.get(file_key(k)).map(PathBuf::as_path)
+    }
+
     pub fn file(&self, k: FileKind) -> Option<String> {
-        self.files.get(file_key(k)).and_then(|p| p.file_name()).map(|n| n.to_string_lossy().into_owned())
+        self.file_path(k)?.file_name().map(|n| n.to_string_lossy().into_owned())
     }
 }
 
@@ -605,12 +613,11 @@ impl Controller {
         let result = match mode {
             Mode::Backup => {
                 *self.plan.lock().unwrap() = None;
-                let dir = self.shared.lock().unwrap().backup_dir.display().to_string();
                 self.with(|s| {
                     s.marks.clear();
                     s.plan = Some(PlanView { kind: PlanKind::Backup, title: "Save a full backup".into(), count: 0,
                         ranges: "0x00000-0xFFFFF".into(), short: String::new(),
-                        notes: vec![format!("Reads all 256 sectors (1 MiB) into {dir}; writes nothing to the unit.")],
+                        notes: vec!["Choose a name and folder for all 256 sectors (1 MiB). Nothing is written to the unit.".into()],
                         warnings: vec![], ready: true });
                 });
                 return;
@@ -815,23 +822,52 @@ impl Controller {
         self.replan();
     }
 
-    pub fn save_backup(&self) {
-        self.work("backup", |c| {
+    pub fn save_backup(&self, dialog: rfd::FileDialog) {
+        self.save_backup_with(move |c| {
+            let (dir, stem) = {
+                let g = c.unit.lock().unwrap();
+                let u = g.as_ref().ok_or_else(|| Error::Refused("no unit connected".into()))?;
+                (u.backup_dir.clone(), u.backup_stem())
+            };
+            let mut dialog = dialog.set_title("Save full backup")
+                .add_filter("Flash backups", &["bin"]).set_file_name(format!("{stem}.bin"));
+            // A missing or unwritable default must not prevent choosing another folder.
+            if crate::ops::create_dirs(&dir).is_ok() {
+                dialog = dialog.set_directory(dir);
+            }
+            Ok(dialog.save_file())
+        });
+    }
+
+    fn save_backup_with(&self, pick: impl FnOnce(&Controller) -> Result<Option<PathBuf>, Error> + Send + 'static) {
+        // Keep this session busy through Save As. The scanner cannot replace
+        // the unit behind the dialog, and no lock is held while the user types.
+        let admit = |s: &Shared| s.mode == Mode::Backup && s.phase == Phase::Ready
+            && self.picking.swap(1, Ordering::SeqCst) == 0;
+        self.work_if("backup", admit, move |c| {
+            let claim = PickerClaim(Some(c.clone()));
+            // Return through work_if even if the native picker unwinds, so
+            // both the picker claim and the session's busy flag are released.
+            let picked = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| pick(c)))
+                .map_err(|_| Error::Io("The backup dialog failed to open.".into()))??;
+            drop(claim);
+            let Some(path) = picked else { return Ok(()) };
+            let mut g = c.unit.lock().unwrap();
+            let u = g.as_mut().ok_or_else(|| Error::Refused("no unit connected".into()))?;
             c.with(|s| {
                 s.phase = Phase::Working;
                 s.stage[1] = Stage::Active;
             });
-            let path = {
-                let mut g = c.unit.lock().unwrap();
-                let u = g.as_mut().ok_or_else(|| Error::Refused("no unit connected".into()))?;
-                u.save_backup(None)?
-            };
+            let path = u.save_backup_as(path).inspect_err(|_| {
+                c.with(|s| s.stage[1] = if s.backup_saved.is_some() { Stage::Done } else { Stage::Idle });
+            })?;
+            drop(g);
             c.log(format!("Backup saved: {}", path.display()));
+            c.with(|s| s.backup_saved = Some(path.clone()));
             c.refresh_backups();
             c.with(|s| {
                 s.phase = Phase::Done;
                 s.stage[1] = Stage::Done;
-                s.backup_saved = path.file_name().map(|n| n.to_string_lossy().into_owned());
                 s.alert = Some((AlertKind::Done, format!("Backup saved:\n{}", path.display())));
             });
             Ok(())
@@ -908,7 +944,7 @@ impl Controller {
                 let u = g.as_mut().ok_or_else(|| Error::Refused("no unit connected".into()))?;
                 let r = u.apply(&plan, &mut event, &mut |m| log_lines.push(m));
                 have_backup = u.backup_path.is_some();
-                let saved = u.backup_path.as_ref().and_then(|p| p.file_name()).map(|n| n.to_string_lossy().into_owned());
+                let saved = u.backup_path.clone();
                 let view = device_view(u);
                 let map = sector_map(&u.flash, u.dev.chip_key(), u.board());
                 c.with(|s| {
@@ -995,8 +1031,11 @@ impl Controller {
     }
 
     fn refresh_backups(&self) {
-        let dir = self.shared.lock().unwrap().backup_dir.clone();
-        let list = recent_backups(&dir, 6);
+        let (dir, saved) = {
+            let s = self.shared.lock().unwrap();
+            (s.backup_dir.clone(), s.backup_saved.clone())
+        };
+        let list = recent_backups(&dir, saved, 6);
         self.with(|s| s.backups = list);
     }
 }
@@ -1061,13 +1100,23 @@ fn device_view(u: &Unit) -> DeviceView {
     }
 }
 
-fn recent_backups(dir: &Path, n: usize) -> Vec<BackupInfo> {
-    let Ok(rd) = std::fs::read_dir(dir) else { return vec![] };
-    let mut v: Vec<(std::time::SystemTime, PathBuf)> = rd.flatten()
-        .filter(|e| e.path().extension().is_some_and(|x| x == "bin"))
-        .filter_map(|e| Some((e.metadata().ok()?.modified().ok()?, e.path())))
-        .collect();
-    v.sort_by(|a, b| b.0.cmp(&a.0));
+fn recent_backups(dir: &Path, saved: Option<PathBuf>, n: usize) -> Vec<BackupInfo> {
+    let mut v = vec![];
+    if let Ok(entries) = std::fs::read_dir(dir) {
+        for entry in entries.flatten() {
+            let path = entry.path();
+            if path.extension().is_some_and(|x| x.eq_ignore_ascii_case("bin"))
+                && let Ok(time) = entry.metadata().and_then(|m| m.modified()) {
+                v.push((time, path));
+            }
+        }
+    }
+    // Include a Save As destination without scanning the user's other folder.
+    if let Some(path) = saved.filter(|p| p.parent() != Some(dir))
+        && let Ok(time) = path.metadata().and_then(|m| m.modified()) {
+        v.push((time, path));
+    }
+    v.sort_by_key(|(time, _)| std::cmp::Reverse(*time));
     v.into_iter().take(n).map(|(t, p)| {
         let json = std::fs::read_to_string(p.with_extension("json")).unwrap_or_default();
         let firmware = json.split("\"firmware\": \"").nth(1).and_then(|r| r.split('"').next()).unwrap_or("").to_string();
@@ -1113,10 +1162,74 @@ mod picker_tests {
 
     fn wait_closed(c: &Controller) {
         let start = std::time::Instant::now();
-        while c.picking() {
+        while c.picking() || c.snapshot().busy {
             assert!(start.elapsed() < Duration::from_secs(5), "picker did not finish");
             std::thread::sleep(Duration::from_millis(1));
         }
+    }
+
+    #[test]
+    fn cancelling_save_as_keeps_the_session_and_releases_the_picker() {
+        let c = Controller::idle(egui::Context::default());
+        c.with(|s| {
+            s.mode = Mode::Backup;
+            s.phase = Phase::Ready;
+            s.backup_saved = Some(PathBuf::from("earlier.bin"));
+            s.stage[1] = Stage::Done;
+        });
+        let (opened, wait) = mpsc::channel();
+        let (cancel, close) = mpsc::channel();
+        c.save_backup_with(move |_| {
+            opened.send(()).unwrap();
+            close.recv().unwrap();
+            Ok(None)
+        });
+        wait.recv_timeout(Duration::from_secs(5)).unwrap();
+        assert!(c.snapshot().picking && c.snapshot().busy);
+        let (duplicate, rx) = mpsc::channel();
+        c.save_backup_with(move |_| {
+            let _ = duplicate.send(());
+            Ok(None)
+        });
+        assert!(matches!(rx.recv_timeout(Duration::from_secs(1)), Err(mpsc::RecvTimeoutError::Disconnected)));
+        cancel.send(()).unwrap();
+        wait_closed(&c);
+        let s = c.snapshot();
+        assert!(!s.picking && s.alert.is_none());
+        assert_eq!(s.phase, Phase::Ready);
+        assert_eq!(s.stage[1], Stage::Done);
+        assert_eq!(s.backup_name().as_deref(), Some("earlier.bin"));
+    }
+
+    #[test]
+    fn a_failed_save_dialog_releases_the_session() {
+        let c = Controller::idle(egui::Context::default());
+        c.with(|s| {
+            s.mode = Mode::Backup;
+            s.phase = Phase::Ready;
+        });
+        c.save_backup_with(|_| panic!("file dialog failed"));
+        wait_closed(&c);
+        let s = c.snapshot();
+        assert!(matches!(s.alert, Some((AlertKind::Error, _))));
+        assert!(s.backup_saved.is_none());
+    }
+
+    #[test]
+    fn recent_backups_include_the_selected_file_only_from_another_folder() {
+        let root = std::env::temp_dir().join(format!("m-flasher-recent-{}", std::process::id()));
+        let default = root.join("backups");
+        std::fs::create_dir_all(&default).unwrap();
+        let saved = root.join("custom.BIN");
+        let automatic = default.join("auto.bin");
+        for path in [&saved, &automatic, &root.join("unrelated.bin")] {
+            std::fs::write(path, []).unwrap();
+        }
+        let list = recent_backups(&default, Some(saved.clone()), 6);
+        assert_eq!(list.len(), 2);
+        assert!(list.iter().any(|b| b.path == saved));
+        assert_eq!(recent_backups(&default, Some(automatic), 6).len(), 1);
+        std::fs::remove_dir_all(root).unwrap();
     }
 
     #[test]
