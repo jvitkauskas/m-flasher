@@ -50,7 +50,7 @@ pub static SMK37: Board = Board {
     tag: "smk37",
     models: &["SMK-37 Pro", "SMK-37 Elite"],
     flash_id: 0xEB6014,
-    other_flash: &[0xB36014], // the FM-1's newer chip, in SMK-37 Elites sold from late 2026
+    other_flash: &[0xB36014, 0x856014], // the FM-1's newer chip, in SMK-37 Elites sold from late 2026; its first chip, seen in SMK-37 Elites too
     menu_key: "SEQ PLAY",
     factory: &[(0xC1000, 0xC2000), KEY_MAC], // USRTRIM: factory key and pad calibration
     marked: true,
@@ -267,6 +267,8 @@ impl Analysis {
                 n += " (Snoop37)";
             }
             n
+        } else if let Some(v) = find_after(&text, b"Oscuro ", |c| c.is_ascii_digit() || c == b'.') {
+            format!("Oscuro {v}")
         } else if contains(&text, b"Felucca") {
             "Felucca".into()
         } else if let Some((model, version)) = idents.last() {
