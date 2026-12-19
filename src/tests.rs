@@ -290,10 +290,10 @@ fn smk37_markers_outweigh_the_firmware_layout() {
     assert!(a.certain, "{:?}", a.evidence);
     assert!(Analysis::new(&flash, None, CHIP_KEY).certain);
     assert!(Analysis::new(&flash, Some(0xB36014), CHIP_KEY).certain, "the newer chip is in both models");
-    // a flash chip only the FM-1 has is hardware against it: asked
+    // the FM-1's first chip is in SMK-37 Elites too: the calibration decides
     let a = Analysis::new(&flash, Some(FM1.flash_id), CHIP_KEY);
     assert_eq!(a.board, Some(&SMK37));
-    assert!(!a.certain);
+    assert!(a.certain, "{:?}", a.evidence);
 }
 
 #[test]
@@ -501,7 +501,12 @@ fn a_flash_chip_of_both_models_confirms_only_an_unmarked_one() {
 fn a_flash_chip_of_both_models_alone_says_neither() {
     let blank = vec![0xFF; FLASH_SIZE];
     assert_eq!(Analysis::new(&blank, Some(0xB36014), CHIP_KEY).board, None);
-    assert_eq!(Analysis::new(&blank, Some(FM1.flash_id), CHIP_KEY).board, None, "the FM-1's first chip is in SMK-37s too");
+    // the FM-1's first chip is in SMK-37s too, but alone it stays a probable FM-1 (never certain)
+    let a = Analysis::new(&blank, Some(FM1.flash_id), CHIP_KEY);
+    assert_eq!((a.board, a.certain), (Some(&FM1), false));
+    // and an SMK-37 layout alone does not move it to the SMK-37: asked
+    let smk_layout = image_016_with(b"SMK-37 Pro_016\0", 0xBA000, &[("USRTRIM", 0x12, 0xC1000, 0x1000)]);
+    assert_eq!(Analysis::new(&smk_layout, Some(FM1.flash_id), CHIP_KEY).board, None);
     assert_eq!(Analysis::new(&blank, Some(SMK37.flash_id), CHIP_KEY).board, Some(&SMK37), "a chip of one model only points to it");
 }
 

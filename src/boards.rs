@@ -169,10 +169,15 @@ impl Analysis {
         }
         if let Some(id) = flash_id {
             let text = format!("flash chip {}", flash_text(id));
-            match boards_with_flash(id)[..] {
-                [] => {}
-                [b] => ev.push((b, false, text)),
-                ref several => shared = Some((several.to_vec(), text)),
+            let on = boards_with_flash(id);
+            // a model's first chip stays evidence for that model alone, as before:
+            // an SMK-37 may carry it too, but only its calibration says so (strong);
+            // layout alone must not move an FM-1 to the SMK-37
+            let first: Vec<_> = on.iter().copied().filter(|b| b.flash_id == id).collect();
+            match (&on[..], &first[..]) {
+                ([], _) => {}
+                ([b], _) | (_, [b]) => ev.push((b, false, text)),
+                (several, _) => shared = Some((several.to_vec(), text)),
             }
         }
         let fits = |b: &Board| shared.as_ref().is_none_or(|(on, _)| on.iter().any(|o| o.key == b.key));
