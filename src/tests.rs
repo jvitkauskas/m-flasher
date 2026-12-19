@@ -472,7 +472,7 @@ fn the_newer_flash_chip_on_an_smk37_leaves_it_certain() {
     let mut flash = with_boot_area(vec![0xFF; FLASH_SIZE], boot);
     flash[0xC1224..0xC122C].copy_from_slice(b"trimdat\0");
     flash[0xFF000..0xFF008].copy_from_slice(b"TRIMCOPY");
-    for id in [SMK37.flash_id, 0xB36014] {
+    for id in [SMK37.flash_id, 0xB36014, FM1.flash_id] {   // the FM-1's first chip too: SMK-37 Elites have been seen with it
         let a = Analysis::new(&flash, Some(id), CHIP_KEY);
         assert_eq!(a.board, Some(&SMK37), "0x{id:06X}");
         assert!(a.certain, "0x{id:06X}: {:?}", a.evidence);
@@ -481,7 +481,6 @@ fn the_newer_flash_chip_on_an_smk37_leaves_it_certain() {
     let chip: Vec<_> = a.evidence.iter().filter(|e| e.2.starts_with("flash chip")).collect();
     assert_eq!(chip.len(), 1, "shown once: {:?}", a.evidence);
     assert_eq!((chip[0].0, chip[0].2.as_str()), (&SMK37, "flash chip 0xB36014 (new)"));
-    assert!(!Analysis::new(&flash, Some(FM1.flash_id), CHIP_KEY).certain, "the FM-1's older chip is against it");
 }
 
 /// From review: a newer FM-1 with the SMK-37's firmware has only that firmware's
@@ -502,8 +501,8 @@ fn a_flash_chip_of_both_models_confirms_only_an_unmarked_one() {
 fn a_flash_chip_of_both_models_alone_says_neither() {
     let blank = vec![0xFF; FLASH_SIZE];
     assert_eq!(Analysis::new(&blank, Some(0xB36014), CHIP_KEY).board, None);
-    let a = Analysis::new(&blank, Some(FM1.flash_id), CHIP_KEY);
-    assert_eq!((a.board, a.certain), (Some(&FM1), false), "a chip of one model only points to it");
+    assert_eq!(Analysis::new(&blank, Some(FM1.flash_id), CHIP_KEY).board, None, "the FM-1's first chip is in SMK-37s too");
+    assert_eq!(Analysis::new(&blank, Some(SMK37.flash_id), CHIP_KEY).board, Some(&SMK37), "a chip of one model only points to it");
 }
 
 #[test]
@@ -1916,4 +1915,12 @@ fn a_unit_without_a_loader_is_not_asked_again() {
     // asking for another tool's loader fails every time: not taken for "none"
     let (_, c) = start(MockRom { fail_online: 4, ..Default::default() });
     assert!(matches!(c, Err(ScsiError::Failed(e)) if e.contains("0xfc0a")));
+}
+
+#[test]
+fn flavour_word_follows_the_oscuro_tag() {
+    use crate::boards::find_after_text_for_test as f;
+    assert_eq!(f(b"x\0Oscuro 0.91.34 daw\0y", b"Oscuro 0.91.34 "), "daw");
+    assert_eq!(f(b"Oscuro 0.91.34 viroid_ti\0", b"Oscuro 0.91.34 "), "viroid_ti");
+    assert_eq!(f(b"Oscuro 0.91.34\0", b"Oscuro 0.91.34 "), "");
 }

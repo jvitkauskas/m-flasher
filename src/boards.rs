@@ -61,10 +61,10 @@ pub static BOARDS: [&Board; 2] = [&FM1, &SMK37];
 /// newer one: firmware written before the newer one came may not work on it (not
 /// save, say).
 pub fn flash_text(id: u32) -> String {
-    let which = if BOARDS.iter().any(|b| b.other_flash.contains(&id)) {
-        " (new)"
-    } else if BOARDS.iter().any(|b| b.flash_id == id) {
+    let which = if BOARDS.iter().any(|b| b.flash_id == id) {
         " (old)"
+    } else if BOARDS.iter().any(|b| b.other_flash.contains(&id)) {
+        " (new)"
     } else {
         ""
     };
@@ -268,7 +268,10 @@ impl Analysis {
             }
             n
         } else if let Some(v) = find_after(&text, b"Oscuro ", |c| c.is_ascii_digit() || c == b'.') {
-            format!("Oscuro {v}")
+            // "Oscuro 0.91.34 daw": the flavour (the synth or DAW build) follows the version
+            let tag = format!("Oscuro {v} ").into_bytes();
+            let flavour = find_after_text(&text, &tag);
+            if flavour.is_empty() { format!("Oscuro {v}") } else { format!("Oscuro {v} ({flavour})") }
         } else if contains(&text, b"Felucca") {
             "Felucca".into()
         } else if let Some((model, version)) = idents.last() {
@@ -318,6 +321,14 @@ fn find_after(hay: &[u8], prefix: &[u8], ok: impl Fn(u8) -> bool) -> Option<Stri
     None
 }
 
+/// The lowercase word (letters, digits, `_`) right after the first `prefix`, or "".
+fn find_after_text(hay: &[u8], prefix: &[u8]) -> String {
+    let Some(i) = hay.windows(prefix.len()).position(|w| w == prefix) else { return String::new() };
+    let s = i + prefix.len();
+    let n = hay[s..].iter().take_while(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || **c == b'_').count();
+    String::from_utf8_lossy(&hay[s..s + n]).into()
+}
+
 /// ("SMK-37 Pro", "016") for every "MODEL_NNN" identity in the text.
 fn find_identities(text: &[u8]) -> Vec<(String, String)> {
     const MODELS: [&[u8]; 5] = [b"FM-1", b"MiniFM", b"SMK-37 Pro", b"SMK-37 Elite", b"SMK-37+VA"];
@@ -336,3 +347,6 @@ fn find_identities(text: &[u8]) -> Vec<(String, String)> {
     }
     out
 }
+
+#[cfg(test)]
+pub fn find_after_text_for_test(hay: &[u8], prefix: &[u8]) -> String { find_after_text(hay, prefix) }
