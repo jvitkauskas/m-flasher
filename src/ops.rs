@@ -412,7 +412,12 @@ impl<F: Flash> Session<F> {
                                    0x{:05X})", firmware_end - 1, pkg.flash.len() - 1));
         }
         let (mut notes, mut warnings) = (vec![], vec![]);
-        if let Some(m) = &self.analysis.model_name && m != pkg.model() {
+        let models = &self.analysis.firmware_models;
+        if models.len() > 1 {
+            warnings.push(format!("The installed firmware contains conflicting model codes ({}). After this install, \
+                                   the unit will report itself as {} and M-UPGRADE will only accept that model's packages.",
+                                  models.join(", "), pkg.model()));
+        } else if let Some(m) = models.first() && m != pkg.model() {
             warnings.push(format!("The unit runs {m} firmware; this package is for the {}. The unit will then \
                                    report itself as that model, and M-UPGRADE will only take that model's \
                                    packages.", pkg.model()));

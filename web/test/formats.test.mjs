@@ -65,7 +65,7 @@ for (const d of dumps) {
   });
 }
 
-const session = (flash, board) => ({ flash, key: CHIP_KEY, unitId: "u1", analysis: { board, modelName: board.models[0], firmwareText: "x" } });
+const session = (flash, board) => ({ flash, key: CHIP_KEY, unitId: "u1", analysis: { board, firmwareModels: [board.models[0]], firmwareText: "x" } });
 
 test("a restore can't reach the boot area, key area, or the SMK-37's calibration", { skip: !need("smk37-016.fwsc") && "no test data" }, () => {
   const flash = new Uint8Array(f.FLASH_SIZE).fill(0xff);
@@ -191,7 +191,26 @@ test("desktop and web firmware labels", () => {
     const a = analyse(firmwareImage(text, parseInt(vm, 16)), FM1.flashId, CHIP_KEY);
     assert.equal(a.appStatus, f.AppStatus.OK, line);
     assert.equal(a.firmwareText, display, line);
-    assert.equal(a.modelName ?? "-", model, line);
+    assert.equal(a.firmwareModels.join(",") || "-", model, line);
+  }
+});
+
+test("OTA references outside bounded strings prevent stock labels", () => {
+  for (const tail of ["ota-MiniFM_016", "x".repeat(97) + "ota-MiniFM_016\0"]) {
+    const a = analyse(firmwareImage("FM-1_016\0" + tail, 0xba000), FM1.flashId, CHIP_KEY);
+    assert.equal(a.firmwareText, "FM-1_016");
+    assert.deepEqual(a.firmwareModels, ["FM-1"]);
+  }
+});
+
+test("conflicting model codes warn for either package", () => {
+  const flash = firmwareImage("MiniFM_016\0FM-1_0150\0");
+  const analysis = analyse(flash, FM1.flashId, CHIP_KEY);
+  for (const model of ["FM-1", "MiniFM"]) {
+    const pkg = fwsc(`${model}_016`, firmwareImage(`${model}_016\0`).subarray(0, 0x5000));
+    const plan = planFirmware({ flash, analysis, key: CHIP_KEY }, pkg);
+    assert.ok(plan.warnings.some((w) => w.includes("conflicting model codes (FM-1, MiniFM)")
+      && w.includes(`report itself as ${model} `) && w.includes("M-UPGRADE")));
   }
 });
 
@@ -199,6 +218,7 @@ test("firmware change warnings follow the installed model, ignoring OTA titles",
   const pkg = fwsc("FM-1_015", firmwareImage("FM-1_015\0").subarray(0, 0x5000));
   for (const [text, warn] of [
     ["MiniFM_900packed", true], ["MiniFM_016\0FM-1 Variant_9999\0", true],
+    ["FM-1_000\0?MiniFM_016\0", true], ["MiniFM_000\0?FM-1_900\0", false],
     ["ota-Title MiniFM_016\0", false], ["FM-1_015\0", false],
   ]) {
     const flash = firmwareImage(text);

@@ -150,8 +150,10 @@ earlier firmware with its data.
 The **Fame MiniFM** is treated as an FM-1, and either's package installs on the
 other: `MiniFM_016` and `FM-1_016` have the same chip key, data layout and boot
 area. The app warns before such a cross-flash, because the unit then reports
-itself as the other model and M-UPGRADE only accepts that model's packages. The
-backup made before the write brings the original firmware back.
+itself as the other model and M-UPGRADE only accepts that model's packages.
+If the installed firmware contains conflicting model codes, the warning lists
+the possible models and tells you which one the unit will report after the
+install. The backup made before the write brings the original firmware back.
 
 **Old and new flash chips:** FM-1s sold from late 2026, and some SMK-37 Elites
 from then, have another flash chip, shown under **Device info** as `0xB36014 (new)`; earlier

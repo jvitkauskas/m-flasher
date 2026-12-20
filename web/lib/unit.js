@@ -94,17 +94,17 @@ export function analyse(flash, flashId, key) {
 
   const appStatus = appFilesStatus(flash, key);
   let firmwareText = "none";
-  let modelName = null;
+  let firmwareModels = [];
   if (appStatus !== AppStatus.NOT_FOUND) {
     firmwareText = "unknown";
     const app = table.find((e) => e.name === "app.bin");
     if (app && BOOT_AREA + app.addr + app.len <= flash.length) {
       const text = appRead(flash, BOOT_AREA, app.addr, app.len, key);
-      ({ firmwareText, modelName } = identify(text, table.find((e) => e.name === "VM")?.addr, models));
+      ({ firmwareText, firmwareModels } = identify(text, table.find((e) => e.name === "VM")?.addr, models));
     }
   }
   const modelText = board ? (certain ? board.name : `${board.name} (probably)`) : "unknown";
-  return { evidence, board, certain, modelText, bootloaderKind, bootloaderText, appStatus, appStatusText: appStatusText(appStatus), firmwareText, modelName };
+  return { evidence, board, certain, modelText, bootloaderKind, bootloaderText, appStatus, appStatusText: appStatusText(appStatus), firmwareText, firmwareModels };
 }
 
 const refuse = (message) => {
@@ -231,8 +231,11 @@ export function planFirmware(session, raw) {
   if (firmwareEnd > pkgFlash.length) throw refuse(`the package's firmware reaches past its flash image (to ${hex(firmwareEnd - 1, 5)}, the image ends at ${hex(pkgFlash.length - 1, 5)})`);
   const notes = [];
   const warnings = [];
-  if (analysis.modelName && analysis.modelName !== pkg.model) {
-    warnings.push(`The unit runs ${analysis.modelName} firmware; this package is for the ${pkg.model}. The unit will then report itself as that model, and M-UPGRADE will only take that model's packages.`);
+  const { firmwareModels } = analysis;
+  if (firmwareModels.length > 1) {
+    warnings.push(`The installed firmware contains conflicting model codes (${firmwareModels.join(", ")}). After this install, the unit will report itself as ${pkg.model} and M-UPGRADE will only accept that model's packages.`);
+  } else if (firmwareModels.length && firmwareModels[0] !== pkg.model) {
+    warnings.push(`The unit runs ${firmwareModels[0]} firmware; this package is for the ${pkg.model}. The unit will then report itself as that model, and M-UPGRADE will only take that model's packages.`);
   }
   const regions = (img) => appTable(img, key).filter((e) => e.attr === 0x12 || e.attr === 0x92).map((e) => `${e.name}:${e.addr}:${e.len}`).sort().join();
   const old = regions(flash);

@@ -1,6 +1,6 @@
 //! Installed firmware labels. Only the product identity can provide a model
 //! for upgrade warnings. Screen text is for display only. See web/lib/firmware.js.
-use std::collections::HashSet;
+use std::collections::{BTreeMap, HashSet};
 
 type Words<'a> = HashSet<&'a str>;
 
@@ -145,10 +145,22 @@ fn rank<'a>(&(_, model, v): &Code<'a>) -> (bool, usize, &'a str, &'a str) {
     (v != "000", v.len(), v, model)
 }
 
-// Some compilers pack the code next to other text without a NUL. Only
-// recover known models here, and never infer stock from such a match.
-fn embedded(text: &[u8]) -> Option<Code<'_>> {
-    let mut best = None;
+// Keep one code per known product. A version can rank releases of the
+// same product, but cannot resolve a conflict between different products.
+fn known_codes<'a>(text: &'a [u8], ids: &[Code<'a>]) -> BTreeMap<&'a str, Code<'a>> {
+    let mut codes = BTreeMap::new();
+    let mut record = |code: Code<'a>| {
+        if codes.get(code.1).is_none_or(|old| rank(&code) > rank(old)) {
+            codes.insert(code.1, code);
+        }
+    };
+    for &code in ids {
+        if crate::boards::BOARDS.iter().any(|b| b.models.contains(&code.1)) {
+            record(code);
+        }
+    }
+    // Compilers can pack codes next to other text without a NUL, even
+    // when another code is present as a standalone string.
     for run in text.split(|b| !(32..=126).contains(b)).filter(|s| s.len() >= 8) {
         let s = std::str::from_utf8(run).unwrap();
         let s = s.split_once("ota-").map_or(s, |(prefix, _)| prefix);
@@ -157,18 +169,18 @@ fn embedded(text: &[u8]) -> Option<Code<'_>> {
                 let Some(tail) = s[at + model.len()..].strip_prefix('_') else { continue };
                 let n = tail.bytes().take_while(u8::is_ascii_digit).count();
                 if n >= 3 && model.len() + 1 + n <= 96 {
-                    let code = (&s[at..at + model.len() + 1 + n], model, &tail[..n]);
-                    if best.as_ref().is_none_or(|old| rank(&code) > rank(old)) {
-                        best = Some(code);
-                    }
+                    record((&s[at..at + model.len() + 1 + n], model, &tail[..n]));
                 }
             }
         }
     }
-    best
+    if codes.values().any(|code| code.2 != "000") {
+        codes.retain(|_, code| code.2 != "000");
+    }
+    codes
 }
 
-pub fn identify(text: &[u8], vm: Option<u32>) -> (String, Option<String>) {
+pub fn identify(text: &[u8], vm: Option<u32>) -> (String, Vec<String>) {
     // Collect only bounded printable strings ending at a NUL in app.bin.
     let words: Words = text
         .split_inclusive(|&b| b == 0)
@@ -192,22 +204,15 @@ pub fn identify(text: &[u8], vm: Option<u32>) -> (String, Option<String>) {
             .filter_map(parse)
             .collect();
     }
-    // A higher-ranked custom product can supply the label without hiding
-    // a known model used by the firmware-change warning.
-    let known = ids
-        .iter()
-        .copied()
-        .filter(|(_, m, _)| crate::boards::BOARDS.iter().any(|b| b.models.contains(m)))
-        .max_by_key(rank)
-        .or_else(|| embedded(text));
-    let model = known.map(|(_, m, _)| m.to_owned());
-    let best = ids.into_iter().max_by_key(rank).or(known);
+    let known = known_codes(text, &ids);
+    let primary = ids.into_iter().max_by_key(rank);
+    let best = primary.filter(|code| code.2 != "000").or_else(|| known.values().copied().max_by_key(rank)).or(primary);
     let (candidates, strong) = names(&words, best.map(|(_, m, _)| m));
-    let factory = best.is_some_and(|(id, _, _)| standalone && stock(id, vm));
+    let factory = standalone && known.len() == 1 && primary.is_some_and(|(id, _, _)| stock(id, vm));
     let display = if candidates.len() == 1 && (strong || !factory) {
         label(&words, candidates.into_iter().next().unwrap())
     } else if let Some((id, m, version)) = best {
-        if candidates.is_empty() && factory && !words.iter().any(|s| s.contains("ota-")) {
+        if candidates.is_empty() && factory && !text.windows(4).any(|w| w == b"ota-") {
             format!("{m} {version} (stock)")
         } else {
             id.to_owned()
@@ -215,7 +220,16 @@ pub fn identify(text: &[u8], vm: Option<u32>) -> (String, Option<String>) {
     } else {
         "unknown".into()
     };
-    (display, model)
+    (display, known.into_keys().map(str::to_owned).collect())
+}
+
+#[test]
+fn ota_references_outside_bounded_strings_prevent_stock_labels() {
+    for tail in ["ota-MiniFM_016".to_owned(), format!("{}ota-MiniFM_016\0", "x".repeat(97))] {
+        let (display, models) = identify(format!("FM-1_016\0{tail}").as_bytes(), Some(0xba000));
+        assert_eq!(display, "FM-1_016");
+        assert_eq!(models, ["FM-1"]);
+    }
 }
 
 #[test]
@@ -226,8 +240,9 @@ fn desktop_and_web_labels() {
         let display = fields.next().unwrap();
         let product = fields.next().unwrap();
         let text = fields.collect::<Vec<_>>().join("\0").replace(r"\r\n", "\r\n") + "\0";
-        let (actual, model) = identify(text.as_bytes(), Some(vm));
+        let (actual, models) = identify(text.as_bytes(), Some(vm));
         assert_eq!(actual, display, "{case}");
-        assert_eq!(model.as_deref().unwrap_or("-"), product, "{case}");
+        let expected = if product == "-" { "" } else { product };
+        assert_eq!(models.join(","), expected, "{case}");
     }
 }

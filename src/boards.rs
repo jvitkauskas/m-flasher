@@ -116,8 +116,8 @@ pub struct Analysis {
     pub bootloader_text: String,
     pub app_status: AppStatus,
     pub firmware_text: String,
-    /// The firmware's own model name ("SMK-37 Pro", ...), if found.
-    pub model_name: Option<String>,
+    /// Products named by the installed firmware, for upgrade warnings only.
+    pub firmware_models: Vec<String>,
 }
 
 impl Analysis {
@@ -130,7 +130,7 @@ impl Analysis {
             bootloader_text: String::new(),
             app_status: AppStatus::NotFound,
             firmware_text: String::new(),
-            model_name: None,
+            firmware_models: vec![],
         };
         a.model(flash, flash_id, key);
         a.boot(flash);
@@ -253,7 +253,7 @@ impl Analysis {
         }
         let text = app_read(flash, BOOT_AREA, app.addr as usize, app.len as usize, key);
         let vm = table.iter().find(|e| e.name == "VM").map(|e| e.addr);
-        (self.firmware_text, self.model_name) = crate::firmware::identify(&text, vm);
+        (self.firmware_text, self.firmware_models) = crate::firmware::identify(&text, vm);
     }
 
     pub fn model_text(&self) -> String {
