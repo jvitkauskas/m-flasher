@@ -302,7 +302,7 @@ fn minifm_is_identified_as_an_fm1() {
     let a = Analysis::new(&flash, Some(FM1.flash_id), CHIP_KEY);
     assert_eq!(a.board, Some(&FM1));
     assert!(a.certain);
-    assert_eq!(a.model_name.as_deref(), Some("MiniFM"));
+    assert_eq!(a.firmware_models, ["MiniFM"]);
     assert_eq!(a.firmware_text, "MiniFM 016 (stock)");
     assert_eq!(a.app_status, AppStatus::Ok);
 }
@@ -316,7 +316,7 @@ fn minifm_and_fm1_cross_flash_both_ways() {
 
     let mut s = fm1_session(mini.clone(), "minifm-to-fm1");
     let p = s.plan_firmware(&fm1_pkg).unwrap();
-    assert!(p.warnings.iter().any(|w| w.contains("report itself")), "{:?}", p.warnings);
+    assert!(p.warnings.iter().any(|w| w.contains("This package targets")), "{:?}", p.warnings);
     assert_eq!(p.warnings.len(), 1, "the layouts are the same: {:?}", p.warnings);
     apply(&mut s, &p).unwrap();
     assert_eq!(s.analysis.firmware_text, "FM-1 016 (stock)");
@@ -324,7 +324,7 @@ fn minifm_and_fm1_cross_flash_both_ways() {
     assert_eq!(std::fs::read(s.recovery_path().unwrap()).unwrap(), mini, "the MiniFM firmware can be restored");
 
     let p = s.plan_firmware(&mini_pkg).unwrap();
-    assert!(p.warnings.iter().any(|w| w.contains("report itself")), "{:?}", p.warnings);
+    assert!(p.warnings.iter().any(|w| w.contains("This package targets")), "{:?}", p.warnings);
     apply(&mut s, &p).unwrap();
     assert_eq!(s.analysis.firmware_text, "MiniFM 016 (stock)");
     assert_eq!(s.analysis.app_status, AppStatus::Ok);
@@ -340,12 +340,27 @@ fn product_change_warning_uses_the_installed_model_even_with_a_custom_label() {
     for (text, warn) in [
         ("MiniFM_900packed", true),
         ("MiniFM_016\0FM-1 Variant_9999\0", true),
+        ("FM-1_000\0?MiniFM_016\0", true),
+        ("MiniFM_000\0?FM-1_900\0", false),
+        ("ota-FM-1_016?MiniFM_016\0", true),
         ("ota-Title MiniFM_016\0", false),
         ("FM-1_016\0", false),
     ] {
         let s = fm1_session(image_016(text.as_bytes()), "warning");
         let p = s.plan_firmware(&pkg).unwrap();
-        assert_eq!(p.warnings.iter().any(|w| w.contains("report itself")), warn, "{text:?}");
+        assert_eq!(p.warnings.iter().any(|w| w.contains("This package targets")), warn, "{text:?}");
+    }
+}
+
+#[test]
+fn conflicting_model_codes_warn_for_either_package() {
+    let s = fm1_session(image_016(b"MiniFM_016\0FM-1_0150\0"), "conflict");
+    for model in ["FM-1", "MiniFM"] {
+        let id = format!("{model}_016");
+        let pkg = package(&id, &image_016(format!("{id}\0").as_bytes())[..0xA9000]);
+        let p = s.plan_firmware(&pkg).unwrap();
+        assert!(p.warnings.iter().any(|w| w.contains("conflicting model codes (FM-1, MiniFM)")
+            && w.contains(&format!("This package targets {model}.")) && w.contains("M-UPGRADE")));
     }
 }
 
