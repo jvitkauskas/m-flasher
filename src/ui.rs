@@ -107,7 +107,6 @@ pub struct App {
 }
 
 /// Where donations for code signing go (the About dialog).
-const SPONSORS: &str = "https://github.com/sponsors/jvitkauskas";
 const KO_FI: &str = "https://ko-fi.com/jvitkauskas";
 
 /// How long COPY says COPIED after the operation log is copied (s).
@@ -1348,7 +1347,7 @@ impl App {
                     ("M-Flasher is free. The macOS app is signed and notarized through Apple's developer program, \
                       which costs money every year: donations pay for it first. The Windows app isn't signed yet, \
                       which is why Windows asks before it first starts.".into(), INK),
-                ], vec![("GITHUB SPONSORS", 7), ("KO-FI", 8), ("CLOSE", 0)]),
+                ], vec![("KO-FI", 8), ("CLOSE", 0)]),
                 Dialog::Model => {
                     let mut b = vec![
                         ("The model could not be identified for certain. Writing the wrong model's firmware or".to_string(), INK),
@@ -1504,7 +1503,8 @@ impl App {
             // the key we recommend: lit
             let primary = matches!(code, 2 | 5 | 9);
             let r = board.r(x, top + h - 78.0, w, 52.0);
-            let typ = if matches!(code, 7 | 8) { Role::Link } else { Role::Button };
+            let is_link = *code == 8;
+            let typ = if is_link { Role::Link } else { Role::Button };
             let spoken = if *code == 2 { format!("Write {} sectors", st.plan.as_ref().map(|p| p.count).unwrap_or(0)) } else { label.to_string() };
             let resp = accessible_key(
                 &dialog_ui,
@@ -1525,9 +1525,9 @@ impl App {
             if resp.clicked() {
                 if st.alert.is_some() {
                     ctl.dismiss();
-                } else if matches!(code, 7 | 8) {
+                } else if is_link {
                     // a link: the dialog stays
-                    ctl.open_link(if *code == 7 { SPONSORS } else { KO_FI });
+                    ctl.open_link(KO_FI);
                 } else {
                     match code {
                         2 => ctl.confirm(),
