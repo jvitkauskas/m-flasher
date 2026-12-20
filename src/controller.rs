@@ -5,7 +5,7 @@
 
 use crate::boards::{BOARDS, CHIP_KEY, flash_text};
 use crate::cli::default_backup_dir;
-use crate::formats::SECTOR;
+use crate::formats::{AppStatus, SECTOR};
 use crate::jl::{Connection, Flash};
 use crate::ops::{Error, Event, Plan, Session, bundled_bootloader};
 use crate::scsi::{Device, ScsiError, find_devices};
@@ -89,6 +89,7 @@ pub struct PlanView {
 #[derive(Clone, Copy, PartialEq, Debug)]
 pub enum AlertKind {
     Done,
+    Warning,
     Refused,
     Error,
 }
@@ -98,8 +99,7 @@ pub struct DeviceView {
     pub model: String,
     pub certain: bool,
     pub firmware: String,
-    pub app: String,
-    pub app_ok: bool,
+    pub app: AppStatus,
     pub bootloader: String,
     pub flash: String,
     pub chip_key: String,
@@ -997,8 +997,13 @@ impl Controller {
                 if let Some(p) = s.plan.as_mut() {
                     p.ready = false;
                 }
-                s.alert = Some((AlertKind::Done, format!("{total} sectors written, read back and verified. Unplug the unit \
-                    and switch it off and on to start it, or choose another operation.")));
+                s.alert = Some(if s.device.as_ref().is_some_and(|d| d.app == AppStatus::Unverified) {
+                    (AlertKind::Warning, format!("{total} sectors verified in this operation. An earlier write is still \
+                        incomplete. Keep the unit on and retry that write or restore the recovery backup."))
+                } else {
+                    (AlertKind::Done, format!("{total} sectors written, read back and verified. Unplug the unit \
+                        and switch it off and on to start it, or choose another operation."))
+                });
             });
             *c.plan.lock().unwrap() = None;
             Ok(())
@@ -1108,8 +1113,7 @@ fn device_view(u: &Unit) -> DeviceView {
         model,
         certain: a.certain || u.board_override.is_some(),
         firmware: a.firmware_text.clone(),
-        app: a.app_status.text().to_string(),
-        app_ok: a.app_status == crate::formats::AppStatus::Ok,
+        app: a.app_status,
         // the model is shown next to it: no need for the build's board
         bootloader: match a.bootloader {
             crate::boards::BootKind::Open => a.bootloader_text.split(" (").next().unwrap_or_default().to_string(),

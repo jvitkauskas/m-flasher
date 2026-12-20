@@ -3,6 +3,7 @@
 //! controller; this module only draws it and turns clicks into actions.
 
 use crate::controller::{AlertKind, BootSource, Controller, FileKind, Mark, Mode, Phase, PlanKind, Shared, Stage};
+use crate::formats::AppStatus;
 use crate::sectormap::{Region, region_ranges};
 use eframe::egui::{
     self, Align2, Color32, CornerRadius, FontFamily, FontId, Mesh, Pos2, Rect, Response, Role,
@@ -438,6 +439,7 @@ fn prompt(s: &Shared) -> String {
             format!("{verb} 0x{:05X} · {n_done} / {total} · DO NOT SWITCH OFF", s.cur.unwrap_or(0))
         }
         (Some(_), Phase::Done) if s.mode == Mode::Backup => format!("BACKUP SAVED · {}", s.manual_backup_name().unwrap_or_default()),
+        (Some(d), Phase::Done) if d.app == AppStatus::Unverified => "EARLIER WRITE INCOMPLETE · DO NOT SWITCH OFF".into(),
         (Some(_), Phase::Done) => format!("DONE · {} SECTORS VERIFIED · SWITCH OFF AND ON", s.plan.as_ref().map(|p| p.count).unwrap_or(0)),
         (Some(_), _) => match &s.plan {
             None => "CHOOSE AN OPERATION BELOW".into(),
@@ -617,7 +619,7 @@ impl eframe::App for App {
         let device_summary = match dev {
             Some(d) => format!(
                 "Connected device. Model: {}. Firmware: {}. Firmware check: {}. Bootloader: {}. Flash chip: {}. Chip key: {}",
-                d.model, d.firmware, d.app, d.bootloader, d.flash, d.chip_key
+                d.model, d.firmware, d.app.text(), d.bootloader, d.flash, d.chip_key
             ),
             None if st.phase == Phase::Connecting => "Connecting to device".to_string(),
             None if st.multiple => "More than one device found".to_string(),
@@ -656,7 +658,7 @@ impl eframe::App for App {
             Some(d) => [
                 [("MODEL", d.model.to_uppercase(), if d.certain { INK } else { WARN }), ("BOOTLOADER", d.bootloader.clone(), INK)],
                 [("FIRMWARE", d.firmware.clone(), INK), ("FLASH CHIP", format!("{} · 1 MiB", d.flash), INK)],
-                [("FIRMWARE CHECK", d.app.clone(), if d.app_ok { MINT } else { BAD }), ("CHIP KEY", d.chip_key.clone(), if d.chip_key_ok { INK } else { WARN })],
+                [("FIRMWARE CHECK", d.app.text().into(), if d.app == AppStatus::Ok { MINT } else { BAD }), ("CHIP KEY", d.chip_key.clone(), if d.chip_key_ok { INK } else { WARN })],
             ],
             None => [
                 [("MODEL", dash.clone(), INK), ("BOOTLOADER", dash.clone(), INK)],
@@ -1255,6 +1257,7 @@ impl App {
         let (title, body, keys): (&str, Vec<(String, Color32)>, Vec<(&str, u8)>) = if let Some((kind, text)) = &st.alert {
             let (t, c) = match kind {
                 AlertKind::Done => ("DONE", MINT),
+                AlertKind::Warning => ("WARNING", WARN),
                 AlertKind::Refused => ("REFUSED", BAD),
                 AlertKind::Error => ("ERROR", BAD),
             };

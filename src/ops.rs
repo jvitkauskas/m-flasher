@@ -142,6 +142,8 @@ pub struct Session<F: Flash> {
     pub backup_dir: PathBuf,
     // Only the pre-write check can establish or replace the recovery pair.
     recovery: Option<Recovery>,
+    // A later operation can verify different sectors in the same session.
+    unverified: [bool; FLASH_SIZE / SECTOR],
     pub board_override: Option<&'static Board>,
     /// The flash chip's factory-unique ID (our loader only): which unit this is.
     pub unit_id: Option<String>,
@@ -198,7 +200,8 @@ impl<F: Flash> Session<F> {
         }
         let analysis = Analysis::new(&a, Some(dev.flash_id()), dev.chip_key());
         let unit_id = dev.unique_id();
-        Ok(Session { dev, flash: a, analysis, backup_dir, recovery: None, board_override: None, unit_id, display: false })
+        Ok(Session { dev, flash: a, analysis, backup_dir, recovery: None, unverified: [false; FLASH_SIZE / SECTOR],
+                     board_override: None, unit_id, display: false })
     }
 
     pub fn board(&self) -> Option<&'static Board> {
@@ -606,6 +609,12 @@ impl<F: Flash> Session<F> {
         Plan::new(title, &self.flash, target, vec![(0, BOOT_AREA)], vec![note.into()], warnings)
     }
 
+    fn mark_partial(&mut self) {
+        // Keep the board evidence intact so the user can retry.
+        self.analysis.firmware_text = "partial".into();
+        self.analysis.app_status = AppStatus::Unverified;
+    }
+
     pub fn apply(&mut self, plan: &Plan, event: &mut dyn FnMut(Event), log: &mut dyn FnMut(String)) -> Result<(), Error> {
         if plan.sectors.is_empty() {
             log("Nothing to write".into());
@@ -616,14 +625,13 @@ impl<F: Flash> Session<F> {
             else if plan.title.starts_with("Restore") { " RESTORE BACKUP" } else { " BOOTLOADER" };
         let total = plan.sectors.len();
         self.screen(&[(3, what, WHITE), (5, " WRITING", WHITE), (6, "", WHITE), (12, " DO NOT SWITCH OFF", AMBER)]);
-        // The recovery pair already has the original labels. Until the whole
-        // write verifies, a manual export may contain a mix of old and new
-        // sectors. Keep the board evidence intact so the user can retry.
-        self.analysis.firmware_text = "partial".into();
-        self.analysis.app_status = AppStatus::Unverified;
+        // The recovery pair already has the original labels.
+        self.mark_partial();
         let (mut done, mut shown) = (0usize, usize::MAX);
         for (a, b) in plan.runs() {
             let want = &plan.target[a..b];
+            let pending = &mut self.unverified[a / SECTOR..b / SECTOR];
+            pending.fill(true);
             let mut attempt = 1;
             loop {
                 log(format!("Writing 0x{a:05X}-0x{:05X}{}", b - 1, if attempt == 2 { " (again)" } else { "" }));
@@ -653,6 +661,12 @@ impl<F: Flash> Session<F> {
                 }
                 let got = self.dev.read(a, b - a, &mut |_| {})?;
                 if attempt == 2 {
+                    // A fresh plan skips sectors that already match, even if
+                    // another sector in this run failed verification.
+                    for (i, flag) in pending.iter_mut().enumerate() {
+                        let range = i * SECTOR..(i + 1) * SECTOR;
+                        *flag = got[range.clone()] != want[range];
+                    }
                     self.flash[a..b].copy_from_slice(&got);
                     return refuse(format!("0x{a:05X}-0x{:05X} does not read back as written. Do not switch the unit off: \
                                            try again, with another cable or port. Your backup: {}",
@@ -660,12 +674,25 @@ impl<F: Flash> Session<F> {
                 }
                 attempt += 1;
             }
+            pending.fill(false);
             self.flash[a..b].copy_from_slice(want);
             done += (b - a) / SECTOR;
         }
         self.analysis = Analysis::new(&self.flash, Some(self.dev.flash_id()), self.dev.chip_key());
         if self.display {
             self.dev.show(Show::Bar(100, MINT));
+        }
+        // A failed sector may have read back exactly as it was before the
+        // write. Restoring the original image then skips that sector.
+        if self.recovery.as_ref().is_some_and(|r| self.flash == r.backup.image) {
+            self.unverified.fill(false);
+        }
+        if self.unverified.contains(&true) {
+            self.mark_partial();
+            self.screen(&[(5, " RETRY EARLIER WRITE", AMBER), (13, &format!(" {total} SECTORS OK"), MINT),
+                          (12, " DO NOT SWITCH OFF", WHITE)]);
+            log("This write verified. An earlier write is still incomplete. Retry it or restore the recovery backup.".into());
+            return Ok(());
         }
         self.screen(&[(5, " DONE - VERIFIED", MINT), (13, &format!(" {total} SECTORS OK"), MINT), (12, " SWITCH OFF AND ON", WHITE)]);
         log(if self.dev.loader().starts_with("M-Flasher") {

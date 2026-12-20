@@ -1435,6 +1435,92 @@ fn save_as_after_failed_verification_preserves_the_original_recovery_pair() {
 }
 
 #[test]
+fn bootloader_write_does_not_clear_an_interrupted_firmware_export() {
+    let original = with_boot_area(fm1_016_image(), &stock_boot());
+    let mut s = fm1_on(original.clone());
+    let mut target = image_016(b"FM-1_902\0OTHER\0OTHER V9.99\0");
+    // Both sectors are in one run. Only the second needs a retry.
+    target[0x8000] = 1;
+    target[0x9000] = 2;
+    let raw = package("FM-1_902", &target[..0xA9000]);
+    let firmware = s.plan_firmware(&raw).unwrap();
+    s.dev.fail_at = Some(0x9000);
+    s.dev.fail_writes = 2;
+    assert!(matches!(apply(&mut s, &firmware), Err(Error::Refused(_))));
+    let recovery = s.recovery_path().unwrap().to_owned();
+
+    let boot = s.plan_bootloader(None, None).unwrap();
+    assert!(!boot.sectors.is_empty());
+    apply(&mut s, &boot).unwrap();
+    assert_eq!(stored_bootloader(&s.flash).unwrap(), bundled_bootloader(&FM1).unwrap().0);
+    assert_eq!(s.analysis.app_status, AppStatus::Unverified);
+    assert!(s.backup_stem().ends_with("-partial"));
+    let export = s.save_backup(None).unwrap();
+    let json = std::fs::read_to_string(export.with_extension("json")).unwrap();
+    assert!(json.contains(r#""firmware": "partial""#));
+    assert_eq!(std::fs::read(&recovery).unwrap(), original);
+
+    let retry = s.plan_firmware(&raw).unwrap();
+    assert_eq!(retry.sectors, [0x9000]);
+    apply(&mut s, &retry).unwrap();
+    assert_eq!(s.analysis.app_status, AppStatus::Ok);
+    assert!(s.backup_stem().ends_with("-OTHER-V9.99"));
+    std::fs::remove_dir_all(&s.backup_dir).unwrap();
+}
+
+#[test]
+fn each_interrupted_range_needs_verification_or_restoration() {
+    let original = fm1_016_image();
+    let mut s = fm1_on(original.clone());
+    for addr in [0x8000, 0x9000] {
+        let mut target = s.flash.clone();
+        target[addr] = 0;
+        let plan = s.plan_restore(&target, None, false).unwrap();
+        s.dev.fail_writes = 2;
+        assert!(matches!(apply(&mut s, &plan), Err(Error::Refused(_))));
+    }
+
+    // Repairing just the last failure leaves the first one unresolved.
+    let mut target = s.flash.clone();
+    target[0x9000..0xA000].copy_from_slice(&original[0x9000..0xA000]);
+    let repair = s.plan_restore(&target, None, false).unwrap();
+    assert_eq!(repair.sectors, [0x9000]);
+    apply(&mut s, &repair).unwrap();
+    assert_eq!(s.analysis.app_status, AppStatus::Unverified);
+    assert!(s.backup_stem().ends_with("-partial"));
+
+    let restore = s.plan_restore(&original, None, false).unwrap();
+    assert_eq!(restore.sectors, [0x8000]);
+    apply(&mut s, &restore).unwrap();
+    assert_eq!(s.flash, original);
+    assert_eq!(s.analysis.app_status, AppStatus::Ok);
+    assert!(s.backup_stem().ends_with("-FM-1-016-stock"));
+    std::fs::remove_dir_all(&s.backup_dir).unwrap();
+}
+
+#[test]
+fn restoring_the_original_image_can_skip_a_failed_sector_that_already_matches() {
+    let original = fm1_016_image();
+    let mut s = fm1_on(original.clone());
+    let mut target = original.clone();
+    target[0x8000] ^= 1;
+    // FakeFlash flips exactly this bit back on both programming attempts.
+    target[0x9000 + crate::formats::SECTOR / 2] ^= 1;
+    let plan = s.plan_restore(&target, None, false).unwrap();
+    s.dev.fail_at = Some(0x9000);
+    s.dev.fail_writes = 2;
+    assert!(matches!(apply(&mut s, &plan), Err(Error::Refused(_))));
+    assert!(s.backup_stem().ends_with("-partial"));
+
+    let restore = s.plan_restore(&original, None, false).unwrap();
+    assert_eq!(restore.sectors, [0x8000]);
+    apply(&mut s, &restore).unwrap();
+    assert_eq!(s.flash, original);
+    assert_eq!(s.analysis.app_status, AppStatus::Ok);
+    std::fs::remove_dir_all(&s.backup_dir).unwrap();
+}
+
+#[test]
 fn retry_rechecks_the_original_path_after_a_failed_replacement() {
     let original = vec![0x5A; FLASH_SIZE];
     let mut s = session(original.clone());
