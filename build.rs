@@ -1,7 +1,6 @@
-// Windows: the icon, and a manifest running the app as the user (an
-// administrator helper does the SCSI pass-through to the download-mode disk,
-// see src/windows_helper.rs) and declaring it DPI-aware, as resources of the
-// executable.
+// Windows: embed the icon and declare DPI and long path awareness. The app
+// runs as the user. An administrator helper handles SCSI pass-through to
+// the download-mode disk (see src/windows_helper.rs).
 fn main() {
     println!("cargo:rerun-if-changed=build.rs");
     println!("cargo:rerun-if-changed=windows/m-flasher.ico");
@@ -9,14 +8,19 @@ fn main() {
         return;
     }
     let manifest = || {
-        use embed_manifest::manifest::{DpiAwareness, ExecutionLevel};
+        use embed_manifest::manifest::{DpiAwareness, ExecutionLevel, Setting};
         embed_manifest::new_manifest("M-Flasher")
             .requested_execution_level(ExecutionLevel::AsInvoker)
+            .long_path_aware(Setting::Enabled)
             .dpi_awareness(DpiAwareness::PerMonitorV2)
     };
+    // Inline RC strings add a space before the UTF-8 BOM with windres,
+    // so Windows rejects the entire manifest. Embed the XML verbatim.
+    let xml = std::path::PathBuf::from(std::env::var_os("OUT_DIR").unwrap()).join("m-flasher.manifest");
+    std::fs::write(&xml, manifest().to_string()).expect("writing the Windows manifest");
     let mut res = winresource::WindowsResource::new();
     res.set_icon("windows/m-flasher.ico")
-        .set_manifest(&manifest().to_string())
+        .set_manifest_file(xml.to_str().unwrap())
         .set("FileDescription", "M-Flasher")
         .set("ProductName", "M-Flasher")
         // who made it and what the file is called: antivirus heuristics score a

@@ -2,7 +2,7 @@
 // The page: finds a unit, says what it is, and offers what can be done with it.
 import { BOOT_AREA, appFilesStatus, crc32, hex, packageImage, sha256Hex } from "./lib/formats.js";
 import { FINISH, Link, Unit, UnitLost, findPorts } from "./lib/protocol.js";
-import { analyse, describePlan, flashTested, flashText, planFirmware, planRestore } from "./lib/unit.js";
+import { analyse, backupStem, describePlan, flashTested, flashText, planFirmware, planRestore } from "./lib/unit.js";
 import { loadManifest, loadPackage, hasOwnUpdater, variantOf } from "./lib/assets.js";
 
 const TOOL = "m-flasher web 0.1";
@@ -173,7 +173,7 @@ async function saveBackup() {
   const { flash, analysis, info } = state;
   const now = new Date();
   const stamp = `${now.getFullYear()}${pad(now.getMonth() + 1)}${pad(now.getDate())}-${pad(now.getHours())}${pad(now.getMinutes())}${pad(now.getSeconds())}`;
-  const name = `${analysis.board?.key ?? "unknown"}-${stamp}`;
+  const name = backupStem(analysis, stamp);
   const fields = {
     model: analysis.modelText,
     bootloader: analysis.bootloaderText,

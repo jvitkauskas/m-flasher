@@ -119,6 +119,22 @@ jobs:
           New-Item -ItemType Directory pkg | Out-Null
           Copy-Item target/release/m-flasher.exe pkg/M-Flasher.exe
           Copy-Item windows/README.txt, LICENSE pkg/
+      - name: Check Windows startup and the embedded manifest
+        shell: pwsh
+        run: |
+          $exe = (Resolve-Path pkg/M-Flasher.exe).Path
+          $process = Start-Process -FilePath $exe -ArgumentList '--version' -Wait -PassThru -NoNewWindow
+          if ($process.ExitCode -ne 0) { throw "M-Flasher failed to start (exit $($process.ExitCode))" }
+          # Rust can open long paths even when the executable lacks the opt-in.
+          $mt = Get-ChildItem "${env:ProgramFiles(x86)}\Windows Kits\10\bin\*\x64\mt.exe" |
+            Sort-Object FullName -Descending | Select-Object -First 1
+          & $mt.FullName -nologo "-inputresource:$exe;#1" "-out:app.manifest"
+          if ($LASTEXITCODE -ne 0) { throw "Could not extract the application manifest" }
+          [xml]$manifest = Get-Content -Raw app.manifest
+          $longPaths = $manifest.SelectSingleNode("//*[local-name()='longPathAware']")
+          if ($longPaths.InnerText -ne 'true') { throw "Long paths are not enabled" }
+          $level = $manifest.SelectSingleNode("//*[local-name()='requestedExecutionLevel']")
+          if ($level.level -ne 'asInvoker') { throw "Unexpected execution level" }
       - name: Which signature
         # SignPath signs the program: with the test certificate on branches, with
         # the release one on tags once SIGNPATH_RELEASE_SIGNING is 'true'. Not on

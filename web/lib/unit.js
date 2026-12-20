@@ -107,6 +107,14 @@ export function analyse(flash, flashId, key) {
   return { evidence, board, certain, modelText, bootloaderKind, bootloaderText, appStatus, appStatusText: appStatusText(appStatus), firmwareText, firmwareModels };
 }
 
+// Match the desktop suggestion, keeping the date first for sorting.
+export function backupStem({ board, firmwareText }, stamp) {
+  const stem = `${board?.key ?? "unknown"}-${stamp}`;
+  if (!firmwareText || firmwareText === "unknown" || firmwareText === "none") return stem;
+  const label = firmwareText.replace(/[^A-Za-z0-9.+_]+/g, "-").replace(/^[.-]+|[.-]+$/g, "");
+  return label ? `${stem}-${label}` : stem;
+}
+
 const refuse = (message) => {
   const e = new Error(message);
   e.refused = true;

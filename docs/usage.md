@@ -178,15 +178,22 @@ instead, or install the firmware and then put back the stock bootloader.
 ## Saving a backup
 
 Select **Back up the whole flash**, then **Save full backup…** to choose a
-folder and filename. The suggested name includes the model, date and time.
+folder and filename. Suggested names, automatic backups and CLI exports
+include the model, date, time and installed firmware when known, for example
+`fm1-20261220-143052-SHRUB-V2.55.bin`. You can edit the suggested name.
 Keep the `.bin` and its matching `.json` together so M-Flasher can check the
 image and identify the unit when restoring. Choose a new name if either file
 already exists.
 
 Before the first write of each session, M-Flasher automatically saves a
 separate recovery backup in the default folder, even if you have already used
-**Save full backup…**. If a write fails, a manual backup saves the current,
-possibly incomplete image. The recovery backup keeps the original image.
+**Save full backup…**. If a write fails after erasing starts, a manual backup
+can contain a mix of old and new data. While any written sector remains
+unverified in that session, the suggested filename ends in `-partial.bin`
+and the `.json` records the firmware as `partial`, even if you rename the
+export. Writing a different area, such as the bootloader, leaves that warning
+in place. Retry the interrupted write or restore the original recovery backup
+before switching off the unit.
 
 Before each later write, M-Flasher checks both recovery files. If either is
 unavailable or has changed, it saves another copy of the original pair.

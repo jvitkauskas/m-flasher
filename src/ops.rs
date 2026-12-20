@@ -142,6 +142,8 @@ pub struct Session<F: Flash> {
     pub backup_dir: PathBuf,
     // Only the pre-write check can establish or replace the recovery pair.
     recovery: Option<Recovery>,
+    // A later operation can verify different sectors in the same session.
+    unverified: [bool; FLASH_SIZE / SECTOR],
     pub board_override: Option<&'static Board>,
     /// The flash chip's factory-unique ID (our loader only): which unit this is.
     pub unit_id: Option<String>,
@@ -198,7 +200,8 @@ impl<F: Flash> Session<F> {
         }
         let analysis = Analysis::new(&a, Some(dev.flash_id()), dev.chip_key());
         let unit_id = dev.unique_id();
-        Ok(Session { dev, flash: a, analysis, backup_dir, recovery: None, board_override: None, unit_id, display: false })
+        Ok(Session { dev, flash: a, analysis, backup_dir, recovery: None, unverified: [false; FLASH_SIZE / SECTOR],
+                     board_override: None, unit_id, display: false })
     }
 
     pub fn board(&self) -> Option<&'static Board> {
@@ -256,13 +259,29 @@ impl<F: Flash> Session<F> {
     }
 
     pub fn backup_stem(&self) -> String {
+        self.backup_stem_at(&chrono::Local::now().format("%Y%m%d-%H%M%S").to_string())
+    }
+
+    fn backup_stem_at(&self, stamp: &str) -> String {
         let model = self.board().map(|b| b.key).unwrap_or("unknown");
-        format!("{model}-{}", chrono::Local::now().format("%Y%m%d-%H%M%S"))
+        let mut stem = format!("{model}-{stamp}");
+        let firmware = self.analysis.firmware_text.as_str();
+        if !matches!(firmware, "unknown" | "none") {
+            // Text read from a unit must stay within one portable filename.
+            let safe = firmware.split(|c: char| !c.is_ascii_alphanumeric() && !".+_".contains(c))
+                .filter(|s| !s.is_empty()).collect::<Vec<_>>().join("-");
+            let label = safe.trim_matches(['.', '-']);
+            if !label.is_empty() {
+                stem.push('-');
+                stem.push_str(label);
+            }
+        }
+        stem
     }
 
     /// The CLI backup command exports the current image to a free filename.
     pub fn save_backup(&self, dir: Option<&Path>) -> Result<PathBuf, Error> {
-        self.snapshot().save_in(dir.unwrap_or(&self.backup_dir), &self.backup_stem())
+        self.snapshot().save_in(dir.unwrap_or(&self.backup_dir))
     }
 
     /// The Save As dialog chose this exact name. Some systems append the
@@ -279,7 +298,7 @@ impl<F: Flash> Session<F> {
     }
 
     fn snapshot(&self) -> Backup {
-        let stamp = chrono::Local::now().format("%Y%m%d-%H%M%S");
+        let stamp = chrono::Local::now().format("%Y%m%d-%H%M%S").to_string();
         let mut json = String::from("{\n");
         for (k, v) in self.info() {
             json += &format!("  \"{k}\": \"{}\",\n", v.replace('\\', "\\\\").replace('"', "\\\""));
@@ -287,7 +306,7 @@ impl<F: Flash> Session<F> {
         let sha: String = Sha256::digest(&self.flash).iter().map(|b| format!("{b:02x}")).collect();
         json += &format!("  \"sha256\": \"{sha}\",\n");
         json += &format!("  \"saved\": \"{stamp}\",\n  \"tool\": \"m-flasher {}\"\n}}\n", env!("CARGO_PKG_VERSION"));
-        Backup { image: self.flash.clone(), json }
+        Backup { image: self.flash.clone(), json, stem: self.backup_stem_at(&stamp) }
     }
 
     pub fn recovery_path(&self) -> Option<&Path> {
@@ -297,7 +316,6 @@ impl<F: Flash> Session<F> {
     /// The automatic copy must survive losing both the manual export's
     /// drive and the USB session. Always use the configured backup folder.
     fn ensure_backup(&mut self, event: &mut dyn FnMut(Event), log: &mut dyn FnMut(String)) -> Result<(), Error> {
-        let stem = self.backup_stem();
         let recovery = if let Some(recovery) = &mut self.recovery {
             if recovery.backup.matches(&recovery.path) {
                 return Ok(());
@@ -305,12 +323,12 @@ impl<F: Flash> Session<F> {
             event(Event::Backup);
             log("Recovery backup unavailable or changed. Saving another copy.".into());
             // If saving fails, keep the old path so we can recheck it on retry.
-            recovery.path = recovery.backup.save_in(&self.backup_dir, &stem)?;
+            recovery.path = recovery.backup.save_in(&self.backup_dir)?;
             recovery
         } else {
             event(Event::Backup);
             let backup = self.snapshot();
-            let path = backup.save_in(&self.backup_dir, &stem)?;
+            let path = backup.save_in(&self.backup_dir)?;
             self.recovery.insert(Recovery { backup, path })
         };
         log(format!("Backup saved: {}", recovery.path.display()));
@@ -591,6 +609,26 @@ impl<F: Flash> Session<F> {
         Plan::new(title, &self.flash, target, vec![(0, BOOT_AREA)], vec![note.into()], warnings)
     }
 
+    fn mark_partial(&mut self) {
+        // Keep the board evidence intact so the user can retry.
+        self.analysis.firmware_text = "partial".into();
+        self.analysis.app_status = AppStatus::Unverified;
+    }
+
+    fn refresh_after_write(&mut self, verified: bool) {
+        // Even a failed write can read back as the original image. Restore
+        // then has no sectors to write, so reconcile the status immediately.
+        if self.recovery.as_ref().is_some_and(|r| self.flash == r.backup.image) {
+            self.unverified.fill(false);
+        } else if !verified {
+            return; // Keep the partial label and board evidence for a retry.
+        }
+        self.analysis = Analysis::new(&self.flash, Some(self.dev.flash_id()), self.dev.chip_key());
+        if self.unverified.contains(&true) {
+            self.mark_partial();
+        }
+    }
+
     pub fn apply(&mut self, plan: &Plan, event: &mut dyn FnMut(Event), log: &mut dyn FnMut(String)) -> Result<(), Error> {
         if plan.sectors.is_empty() {
             log("Nothing to write".into());
@@ -601,9 +639,13 @@ impl<F: Flash> Session<F> {
             else if plan.title.starts_with("Restore") { " RESTORE BACKUP" } else { " BOOTLOADER" };
         let total = plan.sectors.len();
         self.screen(&[(3, what, WHITE), (5, " WRITING", WHITE), (6, "", WHITE), (12, " DO NOT SWITCH OFF", AMBER)]);
+        // The recovery pair already has the original labels.
+        self.mark_partial();
         let (mut done, mut shown) = (0usize, usize::MAX);
         for (a, b) in plan.runs() {
             let want = &plan.target[a..b];
+            let pending = &mut self.unverified[a / SECTOR..b / SECTOR];
+            pending.fill(true);
             let mut attempt = 1;
             loop {
                 log(format!("Writing 0x{a:05X}-0x{:05X}{}", b - 1, if attempt == 2 { " (again)" } else { "" }));
@@ -633,19 +675,33 @@ impl<F: Flash> Session<F> {
                 }
                 let got = self.dev.read(a, b - a, &mut |_| {})?;
                 if attempt == 2 {
+                    // A fresh plan skips sectors that already match, even if
+                    // another sector in this run failed verification.
+                    for (i, flag) in pending.iter_mut().enumerate() {
+                        let range = i * SECTOR..(i + 1) * SECTOR;
+                        *flag = got[range.clone()] != want[range];
+                    }
                     self.flash[a..b].copy_from_slice(&got);
+                    self.refresh_after_write(false);
                     return refuse(format!("0x{a:05X}-0x{:05X} does not read back as written. Do not switch the unit off: \
                                            try again, with another cable or port. Your backup: {}",
                                           b - 1, self.recovery_path().map(|p| p.display().to_string()).unwrap_or_default()));
                 }
                 attempt += 1;
             }
+            pending.fill(false);
             self.flash[a..b].copy_from_slice(want);
             done += (b - a) / SECTOR;
         }
-        self.analysis = Analysis::new(&self.flash, Some(self.dev.flash_id()), self.dev.chip_key());
+        self.refresh_after_write(true);
         if self.display {
             self.dev.show(Show::Bar(100, MINT));
+        }
+        if self.unverified.contains(&true) {
+            self.screen(&[(5, " RETRY EARLIER WRITE", AMBER), (13, &format!(" {total} SECTORS OK"), MINT),
+                          (12, " DO NOT SWITCH OFF", WHITE)]);
+            log("This write verified. An earlier write is still incomplete. Retry it or restore the recovery backup.".into());
+            return Ok(());
         }
         self.screen(&[(5, " DONE - VERIFIED", MINT), (13, &format!(" {total} SECTORS OK"), MINT), (12, " SWITCH OFF AND ON", WHITE)]);
         log(if self.dev.loader().starts_with("M-Flasher") {
@@ -667,11 +723,13 @@ struct Recovery {
 struct Backup {
     image: Vec<u8>,
     json: String,
+    stem: String,
 }
 
 impl Backup {
-    fn save_in(&self, dir: &Path, stem: &str) -> Result<PathBuf, Error> {
+    fn save_in(&self, dir: &Path) -> Result<PathBuf, Error> {
         create_dirs(dir).map_err(|e| Error::Io(format!("cannot create {}: {e}", dir.display())))?;
+        let stem = &self.stem;
         let mut path = dir.join(format!("{stem}.bin"));
         let mut suffix = 2;
         loop {

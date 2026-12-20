@@ -30,12 +30,13 @@ macro_rules! need {
 }
 
 /// NOR flash: erase sets to 0xFF, programming ANDs bits in. fail_writes:
-/// corrupt that many programs.
+/// corrupt that many programs, optionally only at a particular address.
 pub struct FakeFlash {
     pub mem: Vec<u8>,
     pub key: u16,
     pub id: u32,
     pub fail_writes: usize,
+    pub fail_at: Option<usize>,
     pub disconnect_on_program: bool,
     pub programmed: usize,
     /// Behave like our loader: on-chip CRC32 and a unique ID.
@@ -45,7 +46,8 @@ pub struct FakeFlash {
 
 impl FakeFlash {
     pub fn new(mem: Vec<u8>) -> Self {
-        FakeFlash { mem, key: 0x980F, id: 0xEB6014, fail_writes: 0, disconnect_on_program: false, programmed: 0, own: None, reads: 0 }
+        FakeFlash { mem, key: 0x980F, id: 0xEB6014, fail_writes: 0, fail_at: None,
+                    disconnect_on_program: false, programmed: 0, own: None, reads: 0 }
     }
 }
 
@@ -81,7 +83,7 @@ impl Flash for FakeFlash {
         }
         self.programmed += 1;
         let mut d = data.to_vec();
-        if self.fail_writes > 0 {
+        if self.fail_writes > 0 && self.fail_at.is_none_or(|at| at == addr) {
             self.fail_writes -= 1;
             let m = d.len() / 2;
             d[m] ^= 1;
@@ -1256,6 +1258,49 @@ fn unit_id_decides_same_unit() {
 }
 
 #[test]
+fn backup_names_include_the_installed_firmware_when_known() {
+    let mut s = fm1_session(image_016(b"FM-1_016\0"), "original");
+    assert!(s.backup_stem().ends_with("-FM-1-016-stock"));
+    for (text, suffix) in [
+        ("SMK-37 Elite_49010004", "-SMK-37-Elite_49010004"),
+        ("../Example: A + B?/1.5.", "-Example-A-+-B-1.5"),
+        ("unknown", ""),
+        ("none", ""),
+    ] {
+        s.analysis.firmware_text = text.into();
+        let stem = s.backup_stem();
+        assert!(stem.starts_with("fm1-"));
+        assert_eq!(&stem["fm1-YYYYMMDD-HHMMSS".len()..], suffix);
+    }
+}
+
+#[test]
+fn backup_pairs_round_trip_beyond_windows_max_path() {
+    let mut s = fm1_session(image_016(b"FM-1_901\0SHRUB\0SHRUB V2.55\0"), "0123456789ABCDEF");
+    let root = s.backup_dir.clone();
+    for _ in 0..6 {
+        s.backup_dir.push("鍵盤-01234567890123456789012345678901234567890123456789");
+    }
+    let export = s.save_backup(Some(&s.backup_dir.join("exports"))).unwrap();
+    assert!(export.to_string_lossy().encode_utf16().count() > 260);
+    assert!(export.file_name().unwrap().to_string_lossy().ends_with("-SHRUB-V2.55.bin"));
+    let manual = s.save_backup_as(s.backup_dir.join("my backup 1.0")).unwrap();
+    let original = s.flash.clone();
+    apply(&mut s, &one_sector_change(&original)).unwrap();
+    let recovery = s.recovery_path().unwrap();
+    assert!(recovery.file_name().unwrap().to_string_lossy().ends_with("-SHRUB-V2.55.bin"));
+    for path in [export.as_path(), manual.as_path(), recovery] {
+        let bytes = std::fs::read(path).unwrap();
+        assert_eq!(bytes, original);
+        crate::ops::check_backup_file(path, &bytes).unwrap();
+        let unit = crate::ops::backup_unit_id(path);
+        assert_eq!(unit, s.unit_id);
+        s.plan_restore(&bytes, unit.as_deref(), false).unwrap();
+    }
+    std::fs::remove_dir_all(root).unwrap();
+}
+
+#[test]
 fn save_as_keeps_the_name_folder_and_restore_metadata() {
     let s = session_with(own(vec![0x5A; FLASH_SIZE], "0123456789ABCDEF"));
     let dir = s.backup_dir.with_extension("custom");
@@ -1318,6 +1363,7 @@ fn manual_export_cannot_be_the_only_backup_when_the_session_is_lost() {
     std::fs::write(&s.backup_dir, b"blocked").unwrap();
     assert!(matches!(apply(&mut s, &plan), Err(Error::Io(_))));
     assert!(s.recovery_path().is_none());
+    assert!(!s.backup_stem().ends_with("-partial"));
     assert_eq!(s.dev.mem, original);
     std::fs::remove_file(&s.backup_dir).unwrap();
 
@@ -1331,6 +1377,7 @@ fn manual_export_cannot_be_the_only_backup_when_the_session_is_lost() {
         }
     }, &mut |_| {});
     assert!(matches!(result, Err(Error::Usb(_))));
+    assert!(s.backup_stem().ends_with("-partial"));
     assert_eq!(s.dev.mem[0x5000], 0xFF);
     let path = s.recovery_path().unwrap().to_owned();
     drop(s);
@@ -1344,17 +1391,29 @@ fn manual_export_cannot_be_the_only_backup_when_the_session_is_lost() {
 #[test]
 fn save_as_after_failed_verification_preserves_the_original_recovery_pair() {
     for changed in ["bin", "json"] {
-        let original = vec![0x5A; FLASH_SIZE];
-        let mut s = session(original.clone());
-        let plan = one_sector_change(&original);
+        let original = image_016(b"FM-1_901\0SHRUB\0SHRUB V2.55\0");
+        let mut s = fm1_session(original.clone(), "0123456789ABCDEF");
+        let mut target = image_016(b"FM-1_902\0OTHER\0OTHER V9.99\0");
+        // The app verifies, but a later range fails on both attempts.
+        target[0x9000] = 0;
+        let plan = Plan::new("test".into(), &original, target, vec![(0, FLASH_SIZE)], vec![], vec![]).unwrap();
+        s.dev.fail_at = Some(0x9000);
         s.dev.fail_writes = 2;
         assert!(matches!(apply(&mut s, &plan), Err(Error::Refused(_))));
-        assert_ne!(s.flash, original);
+        assert_eq!(Analysis::new(&s.flash, Some(FM1.flash_id), CHIP_KEY).firmware_text, "OTHER V9.99");
         let path = s.recovery_path().unwrap().to_owned();
+        assert!(path.file_stem().unwrap().to_string_lossy().ends_with("-SHRUB-V2.55"));
         let json = std::fs::read(path.with_extension("json")).unwrap();
+        assert!(std::str::from_utf8(&json).unwrap().contains(r#""firmware": "SHRUB V2.55""#));
 
-        let manual = s.save_backup_as(s.backup_dir.join("partial.bin")).unwrap();
+        assert!(s.backup_stem().ends_with("-partial"));
+        let manual = s.save_backup_as(s.backup_dir.join("my export.bin")).unwrap();
+        assert!(manual.ends_with("my export.bin"));
         assert_eq!(std::fs::read(&manual).unwrap(), s.flash);
+        let metadata = std::fs::read_to_string(manual.with_extension("json")).unwrap();
+        assert!(metadata.contains(r#""firmware": "partial""#));
+        assert!(metadata.contains(r#""app": "UNVERIFIED (write interrupted)""#));
+        crate::ops::check_backup_file(&manual, &s.flash).unwrap();
         assert_eq!(s.recovery_path(), Some(path.as_path()));
 
         let file = path.with_extension(changed);
@@ -1362,13 +1421,133 @@ fn save_as_after_failed_verification_preserves_the_original_recovery_pair() {
         bytes[0] ^= 1;
         std::fs::write(&file, &bytes).unwrap();
         apply(&mut s, &plan).unwrap();
+        assert!(s.backup_stem().ends_with("-OTHER-V9.99"));
+        assert_eq!(s.analysis.app_status, AppStatus::Ok);
         let replacement = s.recovery_path().unwrap();
         assert_ne!(replacement, path);
+        let stem = path.file_stem().unwrap().to_string_lossy();
+        assert_eq!(replacement.file_name().unwrap().to_string_lossy(), format!("{stem}-2.bin"));
         assert_eq!(std::fs::read(replacement).unwrap(), original);
         assert_eq!(std::fs::read(replacement.with_extension("json")).unwrap(), json);
         assert_eq!(std::fs::read(&file).unwrap(), bytes);
         std::fs::remove_dir_all(&s.backup_dir).unwrap();
     }
+}
+
+#[test]
+fn bootloader_write_does_not_clear_an_interrupted_firmware_export() {
+    let original = with_boot_area(fm1_016_image(), &stock_boot());
+    let mut s = fm1_on(original.clone());
+    let mut target = image_016(b"FM-1_902\0OTHER\0OTHER V9.99\0");
+    // Both sectors are in one run. Only the second needs a retry.
+    target[0x8000] = 1;
+    target[0x9000] = 2;
+    let raw = package("FM-1_902", &target[..0xA9000]);
+    let firmware = s.plan_firmware(&raw).unwrap();
+    s.dev.fail_at = Some(0x9000);
+    s.dev.fail_writes = 2;
+    assert!(matches!(apply(&mut s, &firmware), Err(Error::Refused(_))));
+    let recovery = s.recovery_path().unwrap().to_owned();
+
+    let boot = s.plan_bootloader(None, None).unwrap();
+    assert!(!boot.sectors.is_empty());
+    apply(&mut s, &boot).unwrap();
+    assert_eq!(stored_bootloader(&s.flash).unwrap(), bundled_bootloader(&FM1).unwrap().0);
+    assert_eq!(s.analysis.app_status, AppStatus::Unverified);
+    assert!(s.backup_stem().ends_with("-partial"));
+    let export = s.save_backup(None).unwrap();
+    let json = std::fs::read_to_string(export.with_extension("json")).unwrap();
+    assert!(json.contains(r#""firmware": "partial""#));
+    assert_eq!(std::fs::read(&recovery).unwrap(), original);
+
+    let retry = s.plan_firmware(&raw).unwrap();
+    assert_eq!(retry.sectors, [0x9000]);
+    apply(&mut s, &retry).unwrap();
+    assert_eq!(s.analysis.app_status, AppStatus::Ok);
+    assert!(s.backup_stem().ends_with("-OTHER-V9.99"));
+    std::fs::remove_dir_all(&s.backup_dir).unwrap();
+}
+
+#[test]
+fn each_interrupted_range_needs_verification_or_restoration() {
+    let original = fm1_016_image();
+    let mut s = fm1_on(original.clone());
+    for addr in [0x8000, 0x9000] {
+        let mut target = s.flash.clone();
+        target[addr] = 0;
+        let plan = s.plan_restore(&target, None, false).unwrap();
+        s.dev.fail_writes = 2;
+        assert!(matches!(apply(&mut s, &plan), Err(Error::Refused(_))));
+    }
+
+    // Repairing just the last failure leaves the first one unresolved.
+    let mut target = s.flash.clone();
+    target[0x9000..0xA000].copy_from_slice(&original[0x9000..0xA000]);
+    let repair = s.plan_restore(&target, None, false).unwrap();
+    assert_eq!(repair.sectors, [0x9000]);
+    apply(&mut s, &repair).unwrap();
+    assert_eq!(s.analysis.app_status, AppStatus::Unverified);
+    assert!(s.backup_stem().ends_with("-partial"));
+
+    let restore = s.plan_restore(&original, None, false).unwrap();
+    assert_eq!(restore.sectors, [0x8000]);
+    apply(&mut s, &restore).unwrap();
+    assert_eq!(s.flash, original);
+    assert_eq!(s.analysis.app_status, AppStatus::Ok);
+    assert!(s.backup_stem().ends_with("-FM-1-016-stock"));
+    std::fs::remove_dir_all(&s.backup_dir).unwrap();
+}
+
+#[test]
+fn failed_write_that_reads_back_as_the_original_needs_no_restore() {
+    let original = fm1_016_image();
+    let mut s = fm1_on(original.clone());
+    let mut target = original.clone();
+    // Both failed attempts flip the only changed bit back to its original value.
+    target[0x9000 + crate::formats::SECTOR / 2] ^= 1;
+    let plan = s.plan_restore(&target, None, false).unwrap();
+    s.dev.fail_writes = 2;
+    assert!(matches!(apply(&mut s, &plan), Err(Error::Refused(_))));
+    assert_eq!(s.dev.programmed, 2);
+    assert_eq!(s.dev.mem, original);
+    assert_eq!(s.flash, original);
+    assert!(s.plan_restore(&original, None, false).unwrap().sectors.is_empty());
+    assert_eq!(s.analysis.app_status, AppStatus::Ok);
+    assert!(s.backup_stem().ends_with("-FM-1-016-stock"));
+    let export = s.save_backup(None).unwrap();
+    let json = std::fs::read_to_string(export.with_extension("json")).unwrap();
+    assert!(json.contains(r#""firmware": "FM-1 016 (stock)""#));
+    assert!(json.contains(r#""app": "OK""#));
+
+    // A later unrelated change must not bring back a stale sector warning.
+    let mut other = original;
+    other[0x8000] ^= 1;
+    let change = s.plan_restore(&other, None, false).unwrap();
+    apply(&mut s, &change).unwrap();
+    assert_eq!(s.analysis.app_status, AppStatus::Ok);
+    std::fs::remove_dir_all(&s.backup_dir).unwrap();
+}
+
+#[test]
+fn restoring_the_original_image_can_skip_a_failed_sector_that_already_matches() {
+    let original = fm1_016_image();
+    let mut s = fm1_on(original.clone());
+    let mut target = original.clone();
+    target[0x8000] ^= 1;
+    // FakeFlash flips exactly this bit back on both programming attempts.
+    target[0x9000 + crate::formats::SECTOR / 2] ^= 1;
+    let plan = s.plan_restore(&target, None, false).unwrap();
+    s.dev.fail_at = Some(0x9000);
+    s.dev.fail_writes = 2;
+    assert!(matches!(apply(&mut s, &plan), Err(Error::Refused(_))));
+    assert!(s.backup_stem().ends_with("-partial"));
+
+    let restore = s.plan_restore(&original, None, false).unwrap();
+    assert_eq!(restore.sectors, [0x8000]);
+    apply(&mut s, &restore).unwrap();
+    assert_eq!(s.flash, original);
+    assert_eq!(s.analysis.app_status, AppStatus::Ok);
+    std::fs::remove_dir_all(&s.backup_dir).unwrap();
 }
 
 #[test]
