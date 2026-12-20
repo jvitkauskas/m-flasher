@@ -302,7 +302,7 @@ fn minifm_is_identified_as_an_fm1() {
     let a = Analysis::new(&flash, Some(FM1.flash_id), CHIP_KEY);
     assert_eq!(a.board, Some(&FM1));
     assert!(a.certain);
-    assert_eq!(a.model_name.as_deref(), Some("MiniFM"));
+    assert_eq!(a.firmware_models, ["MiniFM"]);
     assert_eq!(a.firmware_text, "MiniFM 016 (stock)");
     assert_eq!(a.app_status, AppStatus::Ok);
 }
@@ -316,7 +316,7 @@ fn minifm_and_fm1_cross_flash_both_ways() {
 
     let mut s = fm1_session(mini.clone(), "minifm-to-fm1");
     let p = s.plan_firmware(&fm1_pkg).unwrap();
-    assert!(p.warnings.iter().any(|w| w.contains("report itself")), "{:?}", p.warnings);
+    assert!(p.warnings.iter().any(|w| w.contains("This package targets")), "{:?}", p.warnings);
     assert_eq!(p.warnings.len(), 1, "the layouts are the same: {:?}", p.warnings);
     apply(&mut s, &p).unwrap();
     assert_eq!(s.analysis.firmware_text, "FM-1 016 (stock)");
@@ -324,7 +324,7 @@ fn minifm_and_fm1_cross_flash_both_ways() {
     assert_eq!(std::fs::read(s.recovery_path().unwrap()).unwrap(), mini, "the MiniFM firmware can be restored");
 
     let p = s.plan_firmware(&mini_pkg).unwrap();
-    assert!(p.warnings.iter().any(|w| w.contains("report itself")), "{:?}", p.warnings);
+    assert!(p.warnings.iter().any(|w| w.contains("This package targets")), "{:?}", p.warnings);
     apply(&mut s, &p).unwrap();
     assert_eq!(s.analysis.firmware_text, "MiniFM 016 (stock)");
     assert_eq!(s.analysis.app_status, AppStatus::Ok);
@@ -332,6 +332,36 @@ fn minifm_and_fm1_cross_flash_both_ways() {
     // the model's own package: nothing to warn about
     assert!(s.plan_firmware(&mini_pkg).unwrap().warnings.is_empty());
     assert!(fm1_session(fm1, "fm1-to-fm1").plan_firmware(&fm1_pkg).unwrap().warnings.is_empty());
+}
+
+#[test]
+fn product_change_warning_uses_the_installed_model_even_with_a_custom_label() {
+    let pkg = package("FM-1_016", &fm1_016_image()[..0xA9000]);
+    for (text, warn) in [
+        ("MiniFM_900packed", true),
+        ("MiniFM_016\0FM-1 Variant_9999\0", true),
+        ("FM-1_000\0?MiniFM_016\0", true),
+        ("MiniFM_000\0?FM-1_900\0", false),
+        ("ota-FM-1_016?MiniFM_016\0", true),
+        ("ota-Title MiniFM_016\0", false),
+        ("FM-1_016\0", false),
+    ] {
+        let s = fm1_session(image_016(text.as_bytes()), "warning");
+        let p = s.plan_firmware(&pkg).unwrap();
+        assert_eq!(p.warnings.iter().any(|w| w.contains("This package targets")), warn, "{text:?}");
+    }
+}
+
+#[test]
+fn conflicting_model_codes_warn_for_either_package() {
+    let s = fm1_session(image_016(b"MiniFM_016\0FM-1_0150\0"), "conflict");
+    for model in ["FM-1", "MiniFM"] {
+        let id = format!("{model}_016");
+        let pkg = package(&id, &image_016(format!("{id}\0").as_bytes())[..0xA9000]);
+        let p = s.plan_firmware(&pkg).unwrap();
+        assert!(p.warnings.iter().any(|w| w.contains("conflicting model codes (FM-1, MiniFM)")
+            && w.contains(&format!("This package targets {model}.")) && w.contains("M-UPGRADE")));
+    }
 }
 
 #[test]
@@ -792,19 +822,18 @@ fn analysis_identifies_the_known_images() {
     assert!(Analysis::new(&need!("fm1-stock.bin"), Some(0xB36014), 0x980F).certain, "the newer chip too");
     assert_eq!(a.firmware_text, "FM-1 015 (stock)");
     let a = Analysis::new(&need!("smk37-snoop37.bin"), None, 0x980F);
-    assert_eq!(a.firmware_text, "SLOOP 2.6 (Snoop37)");
+    assert_eq!(a.firmware_text, "SNOOP37 2.6.1");
     let a = Analysis::new(&need!("smk37-baudgirl.bin"), None, 0x980F);
-    assert_eq!(a.firmware_text, "SMK-37+VA 101 (Baud Girl)");
+    assert_eq!(a.firmware_text, "SMK-37+VA_101");
     assert_eq!(a.board.unwrap().key, "smk37");
 }
 
 #[test]
-fn analysis_identifies_baud_girl_on_the_fm1() {
-    // its FM-1 build calls itself FM-1_101 and moves VM to 0xD9000
+fn unknown_fm1_release_keeps_its_identity() {
     let a = Analysis::new(&need!("fm1-baudgirl.bin"), Some(0x856014), 0x980F);
     assert_eq!(a.board.unwrap().key, "fm1");
     assert!(a.certain);
-    assert_eq!(a.firmware_text, "FM-1 101 (Baud Girl)");
+    assert_eq!(a.firmware_text, "FM-1_101");
 }
 
 #[test]

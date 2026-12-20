@@ -412,12 +412,16 @@ impl<F: Flash> Session<F> {
                                    0x{:05X})", firmware_end - 1, pkg.flash.len() - 1));
         }
         let (mut notes, mut warnings) = (vec![], vec![]);
-        if let Some(m) = &self.analysis.model_name {
-            if m != "SMK-37+VA" && m != pkg.model() {
-                warnings.push(format!("The unit runs {m} firmware; this package is for the {}. The unit will then \
-                                       report itself as that model, and M-UPGRADE will only take that model's \
-                                       packages.", pkg.model()));
-            }
+        let models = &self.analysis.firmware_models;
+        if models.len() > 1 || models.first().is_some_and(|m| m != pkg.model()) {
+            let evidence = if models.len() > 1 {
+                format!("conflicting model codes ({})", models.join(", "))
+            } else {
+                format!("the {} model code", models[0])
+            };
+            warnings.push(format!("The installed firmware contains {evidence}. This package targets {}. \
+                                   The reported model may change. After restart, check which model the unit \
+                                   reports before choosing a package in M-UPGRADE.", pkg.model()));
         }
         let regions = |img: &[u8]| -> Vec<(String, u32, u32)> {
             let mut v: Vec<_> = app_table(img, key).into_iter().filter(|e| e.attr == 0x12 || e.attr == 0x92)

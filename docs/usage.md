@@ -87,6 +87,14 @@ Finder: the system sees an empty disk ("WL82 UBOOT1.00"). M-Flasher finds it
 by itself, reads the whole flash and shows the model, the firmware and the
 bootloader; the unit's own screen then shows what is going on.
 
+The firmware label comes from names and versions in the installed application.
+Some forks keep the original project's screen messages, so the name can still
+refer to that project. When the name is unclear, M-Flasher shows the full
+product code (for example `FM-1_7654321`) or `unknown` if it can't find one.
+`(stock)` means the product code and settings location match a known factory
+release. A modified build can keep both. The label does not determine which
+hardware M-Flasher detects or which flash areas it can write.
+
 A unit with the stock bootloader and a working stock firmware cannot be put
 in download mode from its keys: use **DOWNLOAD MODE**. If the firmware does
 not start, the USB_KEY dongle (a Raspberry Pi Pico) still reaches download
@@ -139,11 +147,13 @@ right for all of them. When switching between 015 and 016, or between firmwares
 whose data layouts differ, the app warns. Restore a backup to return to the
 earlier firmware with its data.
 
-The **Fame MiniFM** is treated as an FM-1, and either's package installs on the
-other: `MiniFM_016` and `FM-1_016` have the same chip key, data layout and boot
-area. The app warns before such a cross-flash, because the unit then reports
-itself as the other model and M-UPGRADE only accepts that model's packages. The
-backup made before the write brings the original firmware back.
+The **Fame MiniFM** is treated as an FM-1. Either model's package installs on
+the other because `MiniFM_016` and `FM-1_016` share a chip key, data layout and
+boot area. M-Flasher warns if the installed firmware's model codes conflict
+with each other or with the package target. The unit may report a different
+model after installation, especially with custom firmware. Check the reported
+model after restart before choosing a package in M-UPGRADE. The backup made
+before the write brings the original firmware back.
 
 **Old and new flash chips:** FM-1s sold from late 2026, and some SMK-37 Elites
 from then, have another flash chip, shown under **Device info** as `0xB36014 (new)`; earlier
