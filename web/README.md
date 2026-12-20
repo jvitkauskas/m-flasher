@@ -17,6 +17,7 @@ A browser can't reach the chip's download mode, which appears as a USB disk. It 
 Both answer the commands in [m-bootloader's specification](https://github.com/jvitkauskas/m-bootloader/blob/main/docs/SPEC.md), sections 11.6 and 11.7: `0x12` says what's answering, `0x23` reads raw flash, `0x24` is the chip's CRC-32 of a range. Writing goes through their existing install, from a package: the page builds one from a backup or a plan. It checks the whole package before erasing, erases the first firmware sector first and writes it last, so an interruption can't pass as firmware.
 
 `lib/formats.js` and `lib/unit.js` follow M-Flasher's `src/formats.rs`, `src/boards.rs` and `src/ops.rs`.
+The installed firmware labels in `lib/firmware.js` and `src/firmware.rs` share test cases in `test/firmware.tsv`.
 
 The packages in `assets/` are m-bootloader's release files: its M-UPGRADE installers and the helper (the stage). `assets/manifest.json` names them, gives their version and each one's SHA-256. The page sends a package only if it matches, so a page left open while the site is updated asks to be reloaded instead of installing a build other than the one it shows. When the packages change, update the hashes: the tests check them, and that the version is the one M-Flasher bundles in `data/`.
 

@@ -163,7 +163,7 @@ impl Analysis {
             ev.push((&SMK37, false, "the firmware has the SMK-37 calibration area".into()));
         } else if ((region("VM") == Some(0x93000) || region("BTIF") == Some(0xE9000)) && region("USR") == Some(0xEA000))
             || (region("VM") == Some(0xBA000) && region("SEQ64") == Some(0xDA000) && region("BTIF") == Some(0xEC000)) {
-            // stock and Baud Girl keep BTIF at 0xE9000 on the FM-1 (0xC0000 on the SMK-37)
+            // older layouts keep BTIF at 0xE9000 on the FM-1 (0xC0000 on the SMK-37)
             // FM-1 016 replaces USR with SEQ64 and moves VM and BTIF.
             ev.push((&FM1, false, "the firmware uses the FM-1 flash layout".into()));
         }
@@ -248,39 +248,12 @@ impl Analysis {
         self.firmware_text = "unknown".into();
         let table = app_table(flash, key);
         let Some(app) = table.iter().find(|e| e.name == "app.bin") else { return };
-        // Baud Girl keeps its settings at 0xD9000 on both models; its FM-1 build
-        // calls itself FM-1_101, like a stock version
-        let baud_girl = table.iter().any(|e| e.name == "VM" && e.addr == 0xD9000);
         if BOOT_AREA + app.addr as usize + app.len as usize > flash.len() {
             return;
         }
         let text = app_read(flash, BOOT_AREA, app.addr as usize, app.len as usize, key);
-        let mut idents = find_identities(&text);
-        idents.sort_by(|a, b| a.1.cmp(&b.1));
-        idents.dedup();
-        if let Some((m, _)) = idents.last() {
-            self.model_name = Some(m.clone());
-        }
-        let name = if let Some(v) = find_after(&text, b"SLOOP ", |c| c.is_ascii_digit() || c == b'.') {
-            let mut n = format!("SLOOP {v}");
-            if self.model_name.as_deref().is_some_and(|m| m.starts_with("SMK")) {
-                n += " (Snoop37)";
-            }
-            n
-        } else if contains(&text, b"Felucca") {
-            "Felucca".into()
-        } else if let Some((model, version)) = idents.last() {
-            let mut n = format!("{model} {version}");
-            if model == "SMK-37+VA" || baud_girl {
-                n += " (Baud Girl)";
-            } else if version != "900" && version != "000" && idents.len() == 1 {
-                n += " (stock)";
-            }
-            n
-        } else {
-            "unknown".into()
-        };
-        self.firmware_text = name;
+        let vm = table.iter().find(|e| e.name == "VM").map(|e| e.addr);
+        (self.firmware_text, self.model_name) = crate::firmware::identify(&text, vm);
     }
 
     pub fn model_text(&self) -> String {
@@ -290,47 +263,4 @@ impl Analysis {
             None => "unknown".into(),
         }
     }
-}
-
-fn contains(hay: &[u8], needle: &[u8]) -> bool {
-    hay.windows(needle.len()).any(|w| w == needle)
-}
-
-/// The run of bytes matching `ok` right after the first `prefix` that has one.
-fn find_after(hay: &[u8], prefix: &[u8], ok: impl Fn(u8) -> bool) -> Option<String> {
-    let mut i = 0;
-    while i + prefix.len() < hay.len() {
-        if &hay[i..i + prefix.len()] == prefix {
-            let s = i + prefix.len();
-            let mut e = s;
-            while e < hay.len() && ok(hay[e]) {
-                e += 1;
-            }
-            let v = &hay[s..e];
-            if v.first().is_some_and(|c| c.is_ascii_digit()) && v.contains(&b'.') {
-                return Some(String::from_utf8_lossy(v).trim_end_matches('.').to_string());
-            }
-        }
-        i += 1;
-    }
-    None
-}
-
-/// ("SMK-37 Pro", "016") for every "MODEL_NNN" identity in the text.
-fn find_identities(text: &[u8]) -> Vec<(String, String)> {
-    const MODELS: [&[u8]; 5] = [b"FM-1", b"MiniFM", b"SMK-37 Pro", b"SMK-37 Elite", b"SMK-37+VA"];
-    let mut out = vec![];
-    for m in MODELS {
-        let mut i = 0;
-        while i + m.len() + 4 <= text.len() {
-            if &text[i..i + m.len()] == m && text[i + m.len()] == b'_' {
-                let d = &text[i + m.len() + 1..i + m.len() + 4];
-                if d.iter().all(|c| c.is_ascii_digit()) {
-                    out.push((String::from_utf8_lossy(m).into(), String::from_utf8_lossy(d).into()));
-                }
-            }
-            i += 1;
-        }
-    }
-    out
 }

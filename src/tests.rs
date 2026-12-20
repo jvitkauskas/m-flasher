@@ -335,6 +335,21 @@ fn minifm_and_fm1_cross_flash_both_ways() {
 }
 
 #[test]
+fn product_change_warning_uses_the_installed_model_even_with_a_custom_label() {
+    let pkg = package("FM-1_016", &fm1_016_image()[..0xA9000]);
+    for (text, warn) in [
+        ("MiniFM_900packed", true),
+        ("MiniFM_016\0FM-1 Variant_9999\0", true),
+        ("ota-Title MiniFM_016\0", false),
+        ("FM-1_016\0", false),
+    ] {
+        let s = fm1_session(image_016(text.as_bytes()), "warning");
+        let p = s.plan_firmware(&pkg).unwrap();
+        assert_eq!(p.warnings.iter().any(|w| w.contains("report itself")), warn, "{text:?}");
+    }
+}
+
+#[test]
 fn minifm_package_is_refused_on_an_smk37() {
     let mut s = fm1_session(image_016(b"MiniFM_016\0"), "minifm-on-smk37");
     s.board_override = Some(&SMK37);
@@ -792,19 +807,18 @@ fn analysis_identifies_the_known_images() {
     assert!(Analysis::new(&need!("fm1-stock.bin"), Some(0xB36014), 0x980F).certain, "the newer chip too");
     assert_eq!(a.firmware_text, "FM-1 015 (stock)");
     let a = Analysis::new(&need!("smk37-snoop37.bin"), None, 0x980F);
-    assert_eq!(a.firmware_text, "SLOOP 2.6 (Snoop37)");
+    assert_eq!(a.firmware_text, "SNOOP37 2.6.1");
     let a = Analysis::new(&need!("smk37-baudgirl.bin"), None, 0x980F);
-    assert_eq!(a.firmware_text, "SMK-37+VA 101 (Baud Girl)");
+    assert_eq!(a.firmware_text, "SMK-37+VA_101");
     assert_eq!(a.board.unwrap().key, "smk37");
 }
 
 #[test]
-fn analysis_identifies_baud_girl_on_the_fm1() {
-    // its FM-1 build calls itself FM-1_101 and moves VM to 0xD9000
+fn unknown_fm1_release_keeps_its_identity() {
     let a = Analysis::new(&need!("fm1-baudgirl.bin"), Some(0x856014), 0x980F);
     assert_eq!(a.board.unwrap().key, "fm1");
     assert!(a.certain);
-    assert_eq!(a.firmware_text, "FM-1 101 (Baud Girl)");
+    assert_eq!(a.firmware_text, "FM-1_101");
 }
 
 #[test]

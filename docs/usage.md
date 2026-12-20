@@ -87,6 +87,14 @@ Finder: the system sees an empty disk ("WL82 UBOOT1.00"). M-Flasher finds it
 by itself, reads the whole flash and shows the model, the firmware and the
 bootloader; the unit's own screen then shows what is going on.
 
+The firmware label comes from names and versions in the installed application.
+Some forks keep the original project's screen messages, so the name can still
+refer to that project. When the name is unclear, M-Flasher shows the full
+product code (for example `FM-1_7654321`) or `unknown` if it can't find one.
+`(stock)` means the product code and settings location match a known factory
+release. A modified build can keep both. The label does not determine which
+hardware M-Flasher detects or which flash areas it can write.
+
 A unit with the stock bootloader and a working stock firmware cannot be put
 in download mode from its keys: use **DOWNLOAD MODE**. If the firmware does
 not start, the USB_KEY dongle (a Raspberry Pi Pico) still reaches download

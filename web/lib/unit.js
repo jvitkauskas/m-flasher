@@ -2,6 +2,7 @@
 // The devices, what a flash image says about a unit, and what may be written, as in M-Flasher's
 // src/boards.rs and src/ops.rs. The web tool writes through MIDI mode, which can't touch the boot
 // area or the key area, and on the SMK-37 keeps Bluetooth and calibration.
+import { identify } from "./firmware.js";
 import {
   AppStatus, BOOT_AREA, FLASH_SIZE, SECTOR, appFilesStatus, appRead, appStatusText, appTable, bootTable,
   bootloaderIdentity, hex, packageFlash, parsePackage, rangesText, storedBootloader,
@@ -20,6 +21,7 @@ export const SMK37 = {
   factory: [[0xc1000, 0xc2000], KEY_MAC], keep: [[0xc0000, 0xc2000]], marked: true,
 };
 export const BOARDS = [FM1, SMK37];
+const models = BOARDS.flatMap((b) => b.models);
 
 export const flashTested = (id) => BOARDS.some((b) => b.flashId === id || b.otherFlash.includes(id));
 
@@ -35,39 +37,6 @@ const matches = (flash, at, text) => {
   const bytes = new TextEncoder().encode(text);
   return flash.length >= at + bytes.length && bytes.every((b, i) => flash[at + i] === b);
 };
-
-function findAscii(hay, text, from = 0) {
-  const needle = new TextEncoder().encode(text);
-  outer: for (let i = from; i + needle.length <= hay.length; i++) {
-    if (hay[i] !== needle[0]) continue;
-    for (let j = 1; j < needle.length; j++) if (hay[i + j] !== needle[j]) continue outer;
-    return i;
-  }
-  return -1;
-}
-
-function findIdentities(text) {
-  const out = [];
-  for (const m of ["FM-1", "MiniFM", "SMK-37 Pro", "SMK-37 Elite", "SMK-37+VA"]) {
-    const prefix = m + "_";
-    for (let i = findAscii(text, prefix); i >= 0; i = findAscii(text, prefix, i + 1)) {
-      const d = text.subarray(i + prefix.length, i + prefix.length + 3);
-      if (d.length === 3 && d.every((c) => c >= 0x30 && c <= 0x39)) out.push([m, String.fromCharCode(...d)]);
-    }
-  }
-  return out;
-}
-
-function slopVersion(text) {
-  const prefix = "SLOOP ";
-  for (let i = findAscii(text, prefix); i >= 0; i = findAscii(text, prefix, i + 1)) {
-    let e = i + prefix.length;
-    let v = "";
-    while (e < text.length && ((text[e] >= 0x30 && text[e] <= 0x39) || text[e] === 0x2e)) v += String.fromCharCode(text[e++]);
-    if (/^\d/.test(v) && v.includes(".")) return v.replace(/\.+$/, "");
-  }
-  return null;
-}
 
 /** What a flash image says: the model and how sure, the bootloader and the installed firmware. */
 export function analyse(flash, flashId, key) {
@@ -131,19 +100,7 @@ export function analyse(flash, flashId, key) {
     const app = table.find((e) => e.name === "app.bin");
     if (app && BOOT_AREA + app.addr + app.len <= flash.length) {
       const text = appRead(flash, BOOT_AREA, app.addr, app.len, key);
-      const idents = findIdentities(text).sort((a, b) => (a[1] < b[1] ? -1 : a[1] > b[1] ? 1 : 0));
-      const unique = [...new Map(idents.map((i) => [i.join("_"), i])).values()];
-      const last = unique[unique.length - 1];
-      if (last) modelName = last[0];
-      const baudGirl = table.some((e) => e.name === "VM" && e.addr === 0xd9000);
-      const sloop = slopVersion(text);
-      if (sloop) firmwareText = `SLOOP ${sloop}${modelName?.startsWith("SMK") ? " (Snoop37)" : ""}`;
-      else if (findAscii(text, "Felucca") >= 0) firmwareText = "Felucca";
-      else if (last) {
-        firmwareText = `${last[0]} ${last[1]}`;
-        if (last[0] === "SMK-37+VA" || baudGirl) firmwareText += " (Baud Girl)";
-        else if (last[1] !== "900" && last[1] !== "000" && unique.length === 1) firmwareText += " (stock)";
-      }
+      ({ firmwareText, modelName } = identify(text, table.find((e) => e.name === "VM")?.addr, models));
     }
   }
   const modelText = board ? (certain ? board.name : `${board.name} (probably)`) : "unknown";
@@ -274,7 +231,7 @@ export function planFirmware(session, raw) {
   if (firmwareEnd > pkgFlash.length) throw refuse(`the package's firmware reaches past its flash image (to ${hex(firmwareEnd - 1, 5)}, the image ends at ${hex(pkgFlash.length - 1, 5)})`);
   const notes = [];
   const warnings = [];
-  if (analysis.modelName && analysis.modelName !== "SMK-37+VA" && analysis.modelName !== pkg.model) {
+  if (analysis.modelName && analysis.modelName !== pkg.model) {
     warnings.push(`The unit runs ${analysis.modelName} firmware; this package is for the ${pkg.model}. The unit will then report itself as that model, and M-UPGRADE will only take that model's packages.`);
   }
   const regions = (img) => appTable(img, key).filter((e) => e.attr === 0x12 || e.attr === 0x92).map((e) => `${e.name}:${e.addr}:${e.len}`).sort().join();

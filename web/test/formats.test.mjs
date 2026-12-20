@@ -35,16 +35,21 @@ test("a package from an image reads back as what MIDI mode expects", () => {
   assert.equal(image.length, 0x5400);
 });
 
-test("real packages parse", { skip: !need("fm1-015.fwsc") && "no test data" }, () => {
-  for (const [name, identity] of [["fm1-015.fwsc", "FM-1_015"], ["smk37-016.fwsc", "SMK-37 Pro_016"], ["smk37elite-016.fwsc", "SMK-37 Elite_016"]]) {
-    const pkg = f.parsePackage(need(name));
+for (const [name, identity] of [
+  ["fm1-015.fwsc", "FM-1_015"],
+  ["smk37-016.fwsc", "SMK-37 Pro_016"],
+  ["smk37elite-016.fwsc", "SMK-37 Elite_016"],
+]) {
+  const raw = need(name);
+  test(`real package ${name} parses`, { skip: !raw && "no test data" }, () => {
+    const pkg = f.parsePackage(raw);
     assert.equal(pkg.identity, identity);
     const flash = f.packageFlash(pkg);
     const padded = new Uint8Array(f.FLASH_SIZE).fill(0xff);
     padded.set(flash);
     assert.equal(f.appFilesStatus(padded, CHIP_KEY), f.AppStatus.OK);
-  }
-});
+  });
+}
 
 // Against what M-Flasher itself said about the same dumps, kept beside them as .json.
 const dumps = process.env.FLASHER_DUMPS ? JSON.parse(readFileSync(process.env.FLASHER_DUMPS, "utf8")) : [];
@@ -150,6 +155,58 @@ function fwsc(identity, flash, more = [], before = []) {
   out.set(image.subarray(blocks * 47), raw.length);
   return out;
 }
+
+// Wrap arbitrary app bytes in a small valid flash image. Exercise analyse()
+// and the actual planner even when vendor fixtures are unavailable.
+function firmwareImage(text, vm = 0x93000) {
+  const flash = new Uint8Array(f.FLASH_SIZE).fill(0xff);
+  const app = new TextEncoder().encode(text);
+  const entry = (index, name, addr, length, attr, crc = 0xffff) => {
+    const bytes = new Uint8Array(32);
+    const view = new DataView(bytes.buffer);
+    view.setUint16(2, crc, true);
+    view.setUint32(4, addr, true);
+    view.setUint32(8, length, true);
+    bytes[12] = attr;
+    bytes.set(new TextEncoder().encode(name), 16);
+    view.setUint16(0, f.crc16(bytes.subarray(2)), true);
+    flash.set(f.enc(bytes, CHIP_KEY ^ (index * 8)), f.BOOT_AREA + index * 32);
+  };
+  entry(0, "app.bin", 0x100, app.length, 0x82, f.crc16(app));
+  entry(1, "VM", vm, 0x20000, 0x12);
+  entry(2, "USR", 0xea000, 0x12000, 0x92);
+  for (let i = 0; i < app.length; i += 32) {
+    const offset = 0x100 + i;
+    flash.set(f.enc(app.subarray(i, i + 32), CHIP_KEY ^ (offset >>> 2)), f.BOOT_AREA + offset);
+  }
+  return flash;
+}
+
+test("desktop and web firmware labels", () => {
+  const cases = readFileSync(new URL("./firmware.tsv", import.meta.url), "utf8");
+  for (const line of cases.trim().split(/\r?\n/)) {
+    if (line.startsWith("#")) continue;
+    const [vm, display, model, ...words] = line.split("\t");
+    const text = words.join("\0").replaceAll("\\r\\n", "\r\n") + "\0";
+    const a = analyse(firmwareImage(text, parseInt(vm, 16)), FM1.flashId, CHIP_KEY);
+    assert.equal(a.appStatus, f.AppStatus.OK, line);
+    assert.equal(a.firmwareText, display, line);
+    assert.equal(a.modelName ?? "-", model, line);
+  }
+});
+
+test("firmware change warnings follow the installed model, ignoring OTA titles", () => {
+  const pkg = fwsc("FM-1_015", firmwareImage("FM-1_015\0").subarray(0, 0x5000));
+  for (const [text, warn] of [
+    ["MiniFM_900packed", true], ["MiniFM_016\0FM-1 Variant_9999\0", true],
+    ["ota-Title MiniFM_016\0", false], ["FM-1_015\0", false],
+  ]) {
+    const flash = firmwareImage(text);
+    const analysis = analyse(flash, FM1.flashId, CHIP_KEY);
+    const plan = planFirmware({ flash, analysis, key: CHIP_KEY }, pkg);
+    assert.equal(plan.warnings.some((w) => w.includes("report itself")), warn, text);
+  }
+});
 
 test("the image size distinguishes a long identity (#95) from 0x7d in the flash image", () => {
   for (const identity of ["SMK-37 Elite_49010004", "FM-1_015"]) {
