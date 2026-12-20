@@ -5,7 +5,7 @@ import { readFileSync, existsSync } from "node:fs";
 import { createHash } from "node:crypto";
 import * as f from "../lib/formats.js";
 import { hasOwnUpdater, loadPackage, sha256, variantOf } from "../lib/assets.js";
-import { CHIP_KEY, FM1, SMK37, analyse, flashText, planFirmware, planRestore } from "../lib/unit.js";
+import { CHIP_KEY, FM1, SMK37, analyse, backupStem, flashText, planFirmware, planRestore } from "../lib/unit.js";
 
 const DATA = process.env.FLASHER_TEST_DATA ?? "";
 const need = (name) => {
@@ -181,6 +181,16 @@ function firmwareImage(text, vm = 0x93000) {
   }
   return flash;
 }
+
+test("backup names include a portable firmware label when known", () => {
+  const stamp = "20261220-143052";
+  const name = (firmwareText) => backupStem({ board: FM1, firmwareText }, stamp);
+  assert.equal(name("SHRUB V2.55"), "fm1-20261220-143052-SHRUB-V2.55");
+  assert.equal(name("FM-1 016 (stock)"), "fm1-20261220-143052-FM-1-016-stock");
+  assert.equal(name("../Example: A + B?/1.5."), "fm1-20261220-143052-Example-A-+-B-1.5");
+  assert.equal(name("unknown"), "fm1-20261220-143052");
+  assert.equal(name("none"), "fm1-20261220-143052");
+});
 
 test("desktop and web firmware labels", () => {
   const cases = readFileSync(new URL("./firmware.tsv", import.meta.url), "utf8");

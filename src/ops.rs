@@ -256,13 +256,29 @@ impl<F: Flash> Session<F> {
     }
 
     pub fn backup_stem(&self) -> String {
+        self.backup_stem_at(&chrono::Local::now().format("%Y%m%d-%H%M%S").to_string())
+    }
+
+    fn backup_stem_at(&self, stamp: &str) -> String {
         let model = self.board().map(|b| b.key).unwrap_or("unknown");
-        format!("{model}-{}", chrono::Local::now().format("%Y%m%d-%H%M%S"))
+        let mut stem = format!("{model}-{stamp}");
+        let firmware = self.analysis.firmware_text.as_str();
+        if !matches!(firmware, "unknown" | "none") {
+            // Text read from a unit must stay within one portable filename.
+            let safe = firmware.split(|c: char| !c.is_ascii_alphanumeric() && !".+_".contains(c))
+                .filter(|s| !s.is_empty()).collect::<Vec<_>>().join("-");
+            let label = safe.trim_matches(['.', '-']);
+            if !label.is_empty() {
+                stem.push('-');
+                stem.push_str(label);
+            }
+        }
+        stem
     }
 
     /// The CLI backup command exports the current image to a free filename.
     pub fn save_backup(&self, dir: Option<&Path>) -> Result<PathBuf, Error> {
-        self.snapshot().save_in(dir.unwrap_or(&self.backup_dir), &self.backup_stem())
+        self.snapshot().save_in(dir.unwrap_or(&self.backup_dir))
     }
 
     /// The Save As dialog chose this exact name. Some systems append the
@@ -279,7 +295,7 @@ impl<F: Flash> Session<F> {
     }
 
     fn snapshot(&self) -> Backup {
-        let stamp = chrono::Local::now().format("%Y%m%d-%H%M%S");
+        let stamp = chrono::Local::now().format("%Y%m%d-%H%M%S").to_string();
         let mut json = String::from("{\n");
         for (k, v) in self.info() {
             json += &format!("  \"{k}\": \"{}\",\n", v.replace('\\', "\\\\").replace('"', "\\\""));
@@ -287,7 +303,7 @@ impl<F: Flash> Session<F> {
         let sha: String = Sha256::digest(&self.flash).iter().map(|b| format!("{b:02x}")).collect();
         json += &format!("  \"sha256\": \"{sha}\",\n");
         json += &format!("  \"saved\": \"{stamp}\",\n  \"tool\": \"m-flasher {}\"\n}}\n", env!("CARGO_PKG_VERSION"));
-        Backup { image: self.flash.clone(), json }
+        Backup { image: self.flash.clone(), json, stem: self.backup_stem_at(&stamp) }
     }
 
     pub fn recovery_path(&self) -> Option<&Path> {
@@ -297,7 +313,6 @@ impl<F: Flash> Session<F> {
     /// The automatic copy must survive losing both the manual export's
     /// drive and the USB session. Always use the configured backup folder.
     fn ensure_backup(&mut self, event: &mut dyn FnMut(Event), log: &mut dyn FnMut(String)) -> Result<(), Error> {
-        let stem = self.backup_stem();
         let recovery = if let Some(recovery) = &mut self.recovery {
             if recovery.backup.matches(&recovery.path) {
                 return Ok(());
@@ -305,12 +320,12 @@ impl<F: Flash> Session<F> {
             event(Event::Backup);
             log("Recovery backup unavailable or changed. Saving another copy.".into());
             // If saving fails, keep the old path so we can recheck it on retry.
-            recovery.path = recovery.backup.save_in(&self.backup_dir, &stem)?;
+            recovery.path = recovery.backup.save_in(&self.backup_dir)?;
             recovery
         } else {
             event(Event::Backup);
             let backup = self.snapshot();
-            let path = backup.save_in(&self.backup_dir, &stem)?;
+            let path = backup.save_in(&self.backup_dir)?;
             self.recovery.insert(Recovery { backup, path })
         };
         log(format!("Backup saved: {}", recovery.path.display()));
@@ -661,11 +676,13 @@ struct Recovery {
 struct Backup {
     image: Vec<u8>,
     json: String,
+    stem: String,
 }
 
 impl Backup {
-    fn save_in(&self, dir: &Path, stem: &str) -> Result<PathBuf, Error> {
+    fn save_in(&self, dir: &Path) -> Result<PathBuf, Error> {
         create_dirs(dir).map_err(|e| Error::Io(format!("cannot create {}: {e}", dir.display())))?;
+        let stem = &self.stem;
         let mut path = dir.join(format!("{stem}.bin"));
         let mut suffix = 2;
         loop {

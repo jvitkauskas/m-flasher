@@ -1241,6 +1241,49 @@ fn unit_id_decides_same_unit() {
 }
 
 #[test]
+fn backup_names_include_the_installed_firmware_when_known() {
+    let mut s = fm1_session(image_016(b"FM-1_016\0"), "original");
+    assert!(s.backup_stem().ends_with("-FM-1-016-stock"));
+    for (text, suffix) in [
+        ("SMK-37 Elite_49010004", "-SMK-37-Elite_49010004"),
+        ("../Example: A + B?/1.5.", "-Example-A-+-B-1.5"),
+        ("unknown", ""),
+        ("none", ""),
+    ] {
+        s.analysis.firmware_text = text.into();
+        let stem = s.backup_stem();
+        assert!(stem.starts_with("fm1-"));
+        assert_eq!(&stem["fm1-YYYYMMDD-HHMMSS".len()..], suffix);
+    }
+}
+
+#[test]
+fn backup_pairs_round_trip_beyond_windows_max_path() {
+    let mut s = fm1_session(image_016(b"FM-1_901\0SHRUB\0SHRUB V2.55\0"), "0123456789ABCDEF");
+    let root = s.backup_dir.clone();
+    for _ in 0..6 {
+        s.backup_dir.push("鍵盤-01234567890123456789012345678901234567890123456789");
+    }
+    let export = s.save_backup(Some(&s.backup_dir.join("exports"))).unwrap();
+    assert!(export.to_string_lossy().encode_utf16().count() > 260);
+    assert!(export.file_name().unwrap().to_string_lossy().ends_with("-SHRUB-V2.55.bin"));
+    let manual = s.save_backup_as(s.backup_dir.join("my backup 1.0")).unwrap();
+    let original = s.flash.clone();
+    apply(&mut s, &one_sector_change(&original)).unwrap();
+    let recovery = s.recovery_path().unwrap();
+    assert!(recovery.file_name().unwrap().to_string_lossy().ends_with("-SHRUB-V2.55.bin"));
+    for path in [export.as_path(), manual.as_path(), recovery] {
+        let bytes = std::fs::read(path).unwrap();
+        assert_eq!(bytes, original);
+        crate::ops::check_backup_file(path, &bytes).unwrap();
+        let unit = crate::ops::backup_unit_id(path);
+        assert_eq!(unit, s.unit_id);
+        s.plan_restore(&bytes, unit.as_deref(), false).unwrap();
+    }
+    std::fs::remove_dir_all(root).unwrap();
+}
+
+#[test]
 fn save_as_keeps_the_name_folder_and_restore_metadata() {
     let s = session_with(own(vec![0x5A; FLASH_SIZE], "0123456789ABCDEF"));
     let dir = s.backup_dir.with_extension("custom");
@@ -1331,11 +1374,13 @@ fn save_as_after_failed_verification_preserves_the_original_recovery_pair() {
     for changed in ["bin", "json"] {
         let original = vec![0x5A; FLASH_SIZE];
         let mut s = session(original.clone());
+        s.analysis.firmware_text = "Original 1.2".into();
         let plan = one_sector_change(&original);
         s.dev.fail_writes = 2;
         assert!(matches!(apply(&mut s, &plan), Err(Error::Refused(_))));
         assert_ne!(s.flash, original);
         let path = s.recovery_path().unwrap().to_owned();
+        s.analysis.firmware_text = "Other 2.0".into();
         let json = std::fs::read(path.with_extension("json")).unwrap();
 
         let manual = s.save_backup_as(s.backup_dir.join("partial.bin")).unwrap();
@@ -1349,6 +1394,8 @@ fn save_as_after_failed_verification_preserves_the_original_recovery_pair() {
         apply(&mut s, &plan).unwrap();
         let replacement = s.recovery_path().unwrap();
         assert_ne!(replacement, path);
+        let stem = path.file_stem().unwrap().to_string_lossy();
+        assert_eq!(replacement.file_name().unwrap().to_string_lossy(), format!("{stem}-2.bin"));
         assert_eq!(std::fs::read(replacement).unwrap(), original);
         assert_eq!(std::fs::read(replacement.with_extension("json")).unwrap(), json);
         assert_eq!(std::fs::read(&file).unwrap(), bytes);
