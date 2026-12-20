@@ -30,12 +30,13 @@ macro_rules! need {
 }
 
 /// NOR flash: erase sets to 0xFF, programming ANDs bits in. fail_writes:
-/// corrupt that many programs.
+/// corrupt that many programs, optionally only at a particular address.
 pub struct FakeFlash {
     pub mem: Vec<u8>,
     pub key: u16,
     pub id: u32,
     pub fail_writes: usize,
+    pub fail_at: Option<usize>,
     pub disconnect_on_program: bool,
     pub programmed: usize,
     /// Behave like our loader: on-chip CRC32 and a unique ID.
@@ -45,7 +46,8 @@ pub struct FakeFlash {
 
 impl FakeFlash {
     pub fn new(mem: Vec<u8>) -> Self {
-        FakeFlash { mem, key: 0x980F, id: 0xEB6014, fail_writes: 0, disconnect_on_program: false, programmed: 0, own: None, reads: 0 }
+        FakeFlash { mem, key: 0x980F, id: 0xEB6014, fail_writes: 0, fail_at: None,
+                    disconnect_on_program: false, programmed: 0, own: None, reads: 0 }
     }
 }
 
@@ -81,7 +83,7 @@ impl Flash for FakeFlash {
         }
         self.programmed += 1;
         let mut d = data.to_vec();
-        if self.fail_writes > 0 {
+        if self.fail_writes > 0 && self.fail_at.is_none_or(|at| at == addr) {
             self.fail_writes -= 1;
             let m = d.len() / 2;
             d[m] ^= 1;
@@ -1361,6 +1363,7 @@ fn manual_export_cannot_be_the_only_backup_when_the_session_is_lost() {
     std::fs::write(&s.backup_dir, b"blocked").unwrap();
     assert!(matches!(apply(&mut s, &plan), Err(Error::Io(_))));
     assert!(s.recovery_path().is_none());
+    assert!(!s.backup_stem().ends_with("-partial"));
     assert_eq!(s.dev.mem, original);
     std::fs::remove_file(&s.backup_dir).unwrap();
 
@@ -1374,6 +1377,7 @@ fn manual_export_cannot_be_the_only_backup_when_the_session_is_lost() {
         }
     }, &mut |_| {});
     assert!(matches!(result, Err(Error::Usb(_))));
+    assert!(s.backup_stem().ends_with("-partial"));
     assert_eq!(s.dev.mem[0x5000], 0xFF);
     let path = s.recovery_path().unwrap().to_owned();
     drop(s);
@@ -1387,19 +1391,29 @@ fn manual_export_cannot_be_the_only_backup_when_the_session_is_lost() {
 #[test]
 fn save_as_after_failed_verification_preserves_the_original_recovery_pair() {
     for changed in ["bin", "json"] {
-        let original = vec![0x5A; FLASH_SIZE];
-        let mut s = session(original.clone());
-        s.analysis.firmware_text = "Original 1.2".into();
-        let plan = one_sector_change(&original);
+        let original = image_016(b"FM-1_901\0SHRUB\0SHRUB V2.55\0");
+        let mut s = fm1_session(original.clone(), "0123456789ABCDEF");
+        let mut target = image_016(b"FM-1_902\0OTHER\0OTHER V9.99\0");
+        // The app verifies, but a later range fails on both attempts.
+        target[0x9000] = 0;
+        let plan = Plan::new("test".into(), &original, target, vec![(0, FLASH_SIZE)], vec![], vec![]).unwrap();
+        s.dev.fail_at = Some(0x9000);
         s.dev.fail_writes = 2;
         assert!(matches!(apply(&mut s, &plan), Err(Error::Refused(_))));
-        assert_ne!(s.flash, original);
+        assert_eq!(Analysis::new(&s.flash, Some(FM1.flash_id), CHIP_KEY).firmware_text, "OTHER V9.99");
         let path = s.recovery_path().unwrap().to_owned();
-        s.analysis.firmware_text = "Other 2.0".into();
+        assert!(path.file_stem().unwrap().to_string_lossy().ends_with("-SHRUB-V2.55"));
         let json = std::fs::read(path.with_extension("json")).unwrap();
+        assert!(std::str::from_utf8(&json).unwrap().contains(r#""firmware": "SHRUB V2.55""#));
 
-        let manual = s.save_backup_as(s.backup_dir.join("partial.bin")).unwrap();
+        assert!(s.backup_stem().ends_with("-partial"));
+        let manual = s.save_backup_as(s.backup_dir.join("my export.bin")).unwrap();
+        assert!(manual.ends_with("my export.bin"));
         assert_eq!(std::fs::read(&manual).unwrap(), s.flash);
+        let metadata = std::fs::read_to_string(manual.with_extension("json")).unwrap();
+        assert!(metadata.contains(r#""firmware": "partial""#));
+        assert!(metadata.contains(r#""app": "UNVERIFIED (write interrupted)""#));
+        crate::ops::check_backup_file(&manual, &s.flash).unwrap();
         assert_eq!(s.recovery_path(), Some(path.as_path()));
 
         let file = path.with_extension(changed);
@@ -1407,6 +1421,8 @@ fn save_as_after_failed_verification_preserves_the_original_recovery_pair() {
         bytes[0] ^= 1;
         std::fs::write(&file, &bytes).unwrap();
         apply(&mut s, &plan).unwrap();
+        assert!(s.backup_stem().ends_with("-OTHER-V9.99"));
+        assert_eq!(s.analysis.app_status, AppStatus::Ok);
         let replacement = s.recovery_path().unwrap();
         assert_ne!(replacement, path);
         let stem = path.file_stem().unwrap().to_string_lossy();

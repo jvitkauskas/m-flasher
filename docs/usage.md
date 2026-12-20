@@ -187,8 +187,11 @@ already exists.
 
 Before the first write of each session, M-Flasher automatically saves a
 separate recovery backup in the default folder, even if you have already used
-**Save full backup…**. If a write fails, a manual backup saves the current,
-possibly incomplete image. The recovery backup keeps the original image.
+**Save full backup…**. If a write fails after erasing starts, a manual backup
+can contain a mix of old and new data. Until a write succeeds in that session,
+the suggested filename ends in `-partial.bin` and the `.json` records the
+firmware as `partial`, even if you rename the export. Use the original
+recovery backup to return to the state before the write.
 
 Before each later write, M-Flasher checks both recovery files. If either is
 unavailable or has changed, it saves another copy of the original pair.

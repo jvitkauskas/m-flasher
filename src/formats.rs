@@ -184,6 +184,7 @@ pub fn app_table(flash: &[u8], key: u16) -> Vec<Entry> {
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub enum AppStatus {
     Ok,
+    Unverified,
     BadCrc,
     Incomplete,
     NotFound,
@@ -193,6 +194,7 @@ impl AppStatus {
     pub fn text(self) -> &'static str {
         match self {
             AppStatus::Ok => "OK",
+            AppStatus::Unverified => "UNVERIFIED (write interrupted)",
             AppStatus::BadCrc => "DAMAGED (checksum fails; it may still start)",
             AppStatus::Incomplete => "INCOMPLETE (partly erased: an interrupted write)",
             AppStatus::NotFound => "none installed",

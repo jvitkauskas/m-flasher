@@ -616,6 +616,11 @@ impl<F: Flash> Session<F> {
             else if plan.title.starts_with("Restore") { " RESTORE BACKUP" } else { " BOOTLOADER" };
         let total = plan.sectors.len();
         self.screen(&[(3, what, WHITE), (5, " WRITING", WHITE), (6, "", WHITE), (12, " DO NOT SWITCH OFF", AMBER)]);
+        // The recovery pair already has the original labels. Until the whole
+        // write verifies, a manual export may contain a mix of old and new
+        // sectors. Keep the board evidence intact so the user can retry.
+        self.analysis.firmware_text = "partial".into();
+        self.analysis.app_status = AppStatus::Unverified;
         let (mut done, mut shown) = (0usize, usize::MAX);
         for (a, b) in plan.runs() {
             let want = &plan.target[a..b];
