@@ -232,10 +232,11 @@ export function planFirmware(session, raw) {
   const notes = [];
   const warnings = [];
   const { firmwareModels } = analysis;
-  if (firmwareModels.length > 1) {
-    warnings.push(`The installed firmware contains conflicting model codes (${firmwareModels.join(", ")}). After this install, the unit will report itself as ${pkg.model} and M-UPGRADE will only accept that model's packages.`);
-  } else if (firmwareModels.length && firmwareModels[0] !== pkg.model) {
-    warnings.push(`The unit runs ${firmwareModels[0]} firmware; this package is for the ${pkg.model}. The unit will then report itself as that model, and M-UPGRADE will only take that model's packages.`);
+  if (firmwareModels.length > 1 || (firmwareModels.length && firmwareModels[0] !== pkg.model)) {
+    const evidence = firmwareModels.length > 1
+      ? `conflicting model codes (${firmwareModels.join(", ")})`
+      : `the ${firmwareModels[0]} model code`;
+    warnings.push(`The installed firmware contains ${evidence}. This package targets ${pkg.model}. The reported model may change. After restart, check which model the unit reports before choosing a package in M-UPGRADE.`);
   }
   const regions = (img) => appTable(img, key).filter((e) => e.attr === 0x12 || e.attr === 0x92).map((e) => `${e.name}:${e.addr}:${e.len}`).sort().join();
   const old = regions(flash);

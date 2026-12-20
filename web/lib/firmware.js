@@ -109,17 +109,30 @@ const compare = (a, b) => a === b ? 0 : a < b ? -1 : 1;
 const rank = (a, b) => compare(a.number !== "000", b.number !== "000")
   || compare(a.number.length, b.number.length) || compare(a.number, b.number) || compare(a.product, b.product);
 
-// Rank versions within a product, but keep competing products for warnings.
+// Skip the OTA title through its numeric release, keeping later packed text.
+function* outsideOta(ascii) {
+  for (const [run] of ascii.matchAll(/[ -~]{8,}/g)) {
+    const [prefix, ...targets] = run.split("ota-");
+    yield prefix;
+    for (const target of targets) {
+      const release = /_\d+/.exec(target);
+      if (release) yield target.slice(release.index + release[0].length);
+    }
+  }
+}
+
+// Track distinct releases before deduplicating products for warnings.
 function knownCodes(ascii, ids, models) {
   const codes = new Map();
+  let singleRelease = true;
   function record(code) {
     const old = codes.get(code.product);
+    if (old && old.id !== code.id) singleRelease = false;
     if (!old || rank(code, old) > 0) codes.set(code.product, code);
   }
   for (const code of ids) if (models.includes(code.product)) record(code);
   // Packed codes can coexist with standalone strings.
-  for (const [run] of ascii.matchAll(/[ -~]{8,}/g)) {
-    const s = run.split("ota-", 1)[0];
+  for (const s of outsideOta(ascii)) {
     for (const product of models) {
       const prefix = product + "_";
       for (let i = s.indexOf(prefix); i >= 0; i = s.indexOf(prefix, i + prefix.length)) {
@@ -133,7 +146,7 @@ function knownCodes(ascii, ids, models) {
   }
   const known = [...codes.values()];
   const active = known.filter((code) => code.number !== "000");
-  return active.length ? active : known;
+  return { known: active.length ? active : known, singleRelease: singleRelease && codes.size === 1 };
 }
 
 export function identify(text, vm, models) {
@@ -144,13 +157,13 @@ export function identify(text, vm, models) {
     ids = [...words].filter((s) => !s.includes("ota-")).map(tail).filter(Boolean).map(identity).filter(Boolean);
   }
   const ascii = new TextDecoder("latin1").decode(text);
-  const known = knownCodes(ascii, ids, models);
+  const { known, singleRelease } = knownCodes(ascii, ids, models);
   const firmwareModels = known.map((code) => code.product).sort();
   const primary = ids.sort(rank).at(-1);
   const best = primary && primary.number !== "000" ? primary : known.sort(rank).at(-1) ?? primary;
   const { id, product, number } = best ?? {};
   const { found, strong } = names(words, product);
-  const factory = standalone && known.length === 1 && stock(primary.id, vm);
+  const factory = standalone && singleRelease && stock(primary.id, vm);
   let firmwareText = id ?? "unknown";
   if (found.size === 1 && (strong || !factory)) firmwareText = label(words, [...found][0]);
   else if (!found.size && factory && !ascii.includes("ota-")) {

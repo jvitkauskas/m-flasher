@@ -210,7 +210,7 @@ test("conflicting model codes warn for either package", () => {
     const pkg = fwsc(`${model}_016`, firmwareImage(`${model}_016\0`).subarray(0, 0x5000));
     const plan = planFirmware({ flash, analysis, key: CHIP_KEY }, pkg);
     assert.ok(plan.warnings.some((w) => w.includes("conflicting model codes (FM-1, MiniFM)")
-      && w.includes(`report itself as ${model} `) && w.includes("M-UPGRADE")));
+      && w.includes(`This package targets ${model}.`) && w.includes("M-UPGRADE")));
   }
 });
 
@@ -219,12 +219,13 @@ test("firmware change warnings follow the installed model, ignoring OTA titles",
   for (const [text, warn] of [
     ["MiniFM_900packed", true], ["MiniFM_016\0FM-1 Variant_9999\0", true],
     ["FM-1_000\0?MiniFM_016\0", true], ["MiniFM_000\0?FM-1_900\0", false],
+    ["ota-FM-1_016?MiniFM_016\0", true],
     ["ota-Title MiniFM_016\0", false], ["FM-1_015\0", false],
   ]) {
     const flash = firmwareImage(text);
     const analysis = analyse(flash, FM1.flashId, CHIP_KEY);
     const plan = planFirmware({ flash, analysis, key: CHIP_KEY }, pkg);
-    assert.equal(plan.warnings.some((w) => w.includes("report itself")), warn, text);
+    assert.equal(plan.warnings.some((w) => w.includes("This package targets")), warn, text);
   }
 });
 

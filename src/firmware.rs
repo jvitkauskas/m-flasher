@@ -145,14 +145,30 @@ fn rank<'a>(&(_, model, v): &Code<'a>) -> (bool, usize, &'a str, &'a str) {
     (v != "000", v.len(), v, model)
 }
 
-// Keep one code per known product. A version can rank releases of the
-// same product, but cannot resolve a conflict between different products.
-fn known_codes<'a>(text: &'a [u8], ids: &[Code<'a>]) -> BTreeMap<&'a str, Code<'a>> {
+// An OTA title can contain spaces. Skip through its numeric release, then
+// resume scanning any other text packed into the same printable run.
+fn outside_ota(run: &str) -> impl Iterator<Item = &str> {
+    let mut parts = run.split("ota-");
+    let prefix = parts.next().unwrap();
+    std::iter::once(prefix).chain(parts.filter_map(|part| {
+        let at = part.as_bytes().windows(2).position(|w| w[0] == b'_' && w[1].is_ascii_digit())?;
+        Some(part[at + 1..].trim_start_matches(|c: char| c.is_ascii_digit()))
+    }))
+}
+
+// Keep one code per product for warnings. Track distinct releases before
+// deduplicating, since only a single release can qualify as stock.
+fn known_codes<'a>(text: &'a [u8], ids: &[Code<'a>]) -> (BTreeMap<&'a str, Code<'a>>, bool) {
     let mut codes = BTreeMap::new();
+    let mut single_release = true;
     let mut record = |code: Code<'a>| {
-        if codes.get(code.1).is_none_or(|old| rank(&code) > rank(old)) {
-            codes.insert(code.1, code);
+        if let Some(old) = codes.get(code.1) {
+            single_release &= old == &code;
+            if rank(&code) <= rank(old) {
+                return;
+            }
         }
+        codes.insert(code.1, code);
     };
     for &code in ids {
         if crate::boards::BOARDS.iter().any(|b| b.models.contains(&code.1)) {
@@ -161,9 +177,8 @@ fn known_codes<'a>(text: &'a [u8], ids: &[Code<'a>]) -> BTreeMap<&'a str, Code<'
     }
     // Compilers can pack codes next to other text without a NUL, even
     // when another code is present as a standalone string.
-    for run in text.split(|b| !(32..=126).contains(b)).filter(|s| s.len() >= 8) {
-        let s = std::str::from_utf8(run).unwrap();
-        let s = s.split_once("ota-").map_or(s, |(prefix, _)| prefix);
+    let runs = text.split(|b| !(32..=126).contains(b)).filter(|s| s.len() >= 8);
+    for s in runs.flat_map(|run| outside_ota(std::str::from_utf8(run).unwrap())) {
         for &model in crate::boards::BOARDS.iter().flat_map(|b| b.models) {
             for (at, _) in s.match_indices(model) {
                 let Some(tail) = s[at + model.len()..].strip_prefix('_') else { continue };
@@ -174,10 +189,11 @@ fn known_codes<'a>(text: &'a [u8], ids: &[Code<'a>]) -> BTreeMap<&'a str, Code<'
             }
         }
     }
+    single_release &= codes.len() == 1;
     if codes.values().any(|code| code.2 != "000") {
         codes.retain(|_, code| code.2 != "000");
     }
-    codes
+    (codes, single_release)
 }
 
 pub fn identify(text: &[u8], vm: Option<u32>) -> (String, Vec<String>) {
@@ -204,11 +220,11 @@ pub fn identify(text: &[u8], vm: Option<u32>) -> (String, Vec<String>) {
             .filter_map(parse)
             .collect();
     }
-    let known = known_codes(text, &ids);
+    let (known, single_release) = known_codes(text, &ids);
     let primary = ids.into_iter().max_by_key(rank);
     let best = primary.filter(|code| code.2 != "000").or_else(|| known.values().copied().max_by_key(rank)).or(primary);
     let (candidates, strong) = names(&words, best.map(|(_, m, _)| m));
-    let factory = standalone && known.len() == 1 && primary.is_some_and(|(id, _, _)| stock(id, vm));
+    let factory = standalone && single_release && primary.is_some_and(|(id, _, _)| stock(id, vm));
     let display = if candidates.len() == 1 && (strong || !factory) {
         label(&words, candidates.into_iter().next().unwrap())
     } else if let Some((id, m, version)) = best {
