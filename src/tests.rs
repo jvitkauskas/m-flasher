@@ -1499,6 +1499,36 @@ fn each_interrupted_range_needs_verification_or_restoration() {
 }
 
 #[test]
+fn failed_write_that_reads_back_as_the_original_needs_no_restore() {
+    let original = fm1_016_image();
+    let mut s = fm1_on(original.clone());
+    let mut target = original.clone();
+    // Both failed attempts flip the only changed bit back to its original value.
+    target[0x9000 + crate::formats::SECTOR / 2] ^= 1;
+    let plan = s.plan_restore(&target, None, false).unwrap();
+    s.dev.fail_writes = 2;
+    assert!(matches!(apply(&mut s, &plan), Err(Error::Refused(_))));
+    assert_eq!(s.dev.programmed, 2);
+    assert_eq!(s.dev.mem, original);
+    assert_eq!(s.flash, original);
+    assert!(s.plan_restore(&original, None, false).unwrap().sectors.is_empty());
+    assert_eq!(s.analysis.app_status, AppStatus::Ok);
+    assert!(s.backup_stem().ends_with("-FM-1-016-stock"));
+    let export = s.save_backup(None).unwrap();
+    let json = std::fs::read_to_string(export.with_extension("json")).unwrap();
+    assert!(json.contains(r#""firmware": "FM-1 016 (stock)""#));
+    assert!(json.contains(r#""app": "OK""#));
+
+    // A later unrelated change must not bring back a stale sector warning.
+    let mut other = original;
+    other[0x8000] ^= 1;
+    let change = s.plan_restore(&other, None, false).unwrap();
+    apply(&mut s, &change).unwrap();
+    assert_eq!(s.analysis.app_status, AppStatus::Ok);
+    std::fs::remove_dir_all(&s.backup_dir).unwrap();
+}
+
+#[test]
 fn restoring_the_original_image_can_skip_a_failed_sector_that_already_matches() {
     let original = fm1_016_image();
     let mut s = fm1_on(original.clone());

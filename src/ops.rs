@@ -615,6 +615,20 @@ impl<F: Flash> Session<F> {
         self.analysis.app_status = AppStatus::Unverified;
     }
 
+    fn refresh_after_write(&mut self, verified: bool) {
+        // Even a failed write can read back as the original image. Restore
+        // then has no sectors to write, so reconcile the status immediately.
+        if self.recovery.as_ref().is_some_and(|r| self.flash == r.backup.image) {
+            self.unverified.fill(false);
+        } else if !verified {
+            return; // Keep the partial label and board evidence for a retry.
+        }
+        self.analysis = Analysis::new(&self.flash, Some(self.dev.flash_id()), self.dev.chip_key());
+        if self.unverified.contains(&true) {
+            self.mark_partial();
+        }
+    }
+
     pub fn apply(&mut self, plan: &Plan, event: &mut dyn FnMut(Event), log: &mut dyn FnMut(String)) -> Result<(), Error> {
         if plan.sectors.is_empty() {
             log("Nothing to write".into());
@@ -668,6 +682,7 @@ impl<F: Flash> Session<F> {
                         *flag = got[range.clone()] != want[range];
                     }
                     self.flash[a..b].copy_from_slice(&got);
+                    self.refresh_after_write(false);
                     return refuse(format!("0x{a:05X}-0x{:05X} does not read back as written. Do not switch the unit off: \
                                            try again, with another cable or port. Your backup: {}",
                                           b - 1, self.recovery_path().map(|p| p.display().to_string()).unwrap_or_default()));
@@ -678,17 +693,11 @@ impl<F: Flash> Session<F> {
             self.flash[a..b].copy_from_slice(want);
             done += (b - a) / SECTOR;
         }
-        self.analysis = Analysis::new(&self.flash, Some(self.dev.flash_id()), self.dev.chip_key());
+        self.refresh_after_write(true);
         if self.display {
             self.dev.show(Show::Bar(100, MINT));
         }
-        // A failed sector may have read back exactly as it was before the
-        // write. Restoring the original image then skips that sector.
-        if self.recovery.as_ref().is_some_and(|r| self.flash == r.backup.image) {
-            self.unverified.fill(false);
-        }
         if self.unverified.contains(&true) {
-            self.mark_partial();
             self.screen(&[(5, " RETRY EARLIER WRITE", AMBER), (13, &format!(" {total} SECTORS OK"), MINT),
                           (12, " DO NOT SWITCH OFF", WHITE)]);
             log("This write verified. An earlier write is still incomplete. Retry it or restore the recovery backup.".into());
