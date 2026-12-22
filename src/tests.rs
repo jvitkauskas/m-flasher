@@ -2167,6 +2167,14 @@ fn an_app_file_past_4_gib_is_damaged() {
 }
 
 #[test]
+fn an_app_file_past_4_gib_has_no_identity() {
+    for (addr, len) in PAST_4_GIB {
+        let a = Analysis::new(&app_entry_image(addr, len), None, CHIP_KEY);
+        assert_eq!((a.app_status, a.firmware_text.as_str()), (AppStatus::BadCrc, "unknown"), "0x{addr:X}, 0x{len:X}");
+    }
+}
+
+#[test]
 fn a_stored_bootloader_past_4_gib_is_unreadable() {
     for len in [0xFFFF_FF70, 0xFFFF_FFFF] {
         assert_eq!(stored_bootloader(&boot_entry_image(&table_entry("uboot.boot", 0, BOOT_AT as u32, len))), None, "0x{len:X}");
