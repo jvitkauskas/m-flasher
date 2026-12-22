@@ -211,7 +211,8 @@ pub fn app_files_status(flash: &[u8], key: u16) -> AppStatus {
         return AppStatus::NotFound;
     }
     for e in files {
-        let (start, end) = (BOOT_AREA + e.addr as usize, BOOT_AREA + e.addr as usize + e.len as usize);
+        let start = BOOT_AREA.saturating_add(e.addr as usize);
+        let end = start.saturating_add(e.len as usize);
         if end > flash.len() {
             return AppStatus::BadCrc;
         }
@@ -238,7 +239,7 @@ pub fn bankcb_check(boot: &[u8]) -> Result<&[u8], FormatError> {
     }
     let (bank, size, offset, pcrc, hcrc) =
         (u16le(boot, 0), u16le(boot, 2) as usize, u32le(boot, 8) as usize, u16le(boot, 12), u16le(boot, 14));
-    let ok = bank == 1 && crc16(&boot[..14]) == hcrc && offset + size <= boot.len();
+    let ok = bank == 1 && crc16(&boot[..14]) == hcrc && offset.saturating_add(size) <= boot.len();
     if !ok || crc16(&boot[offset..offset + size]) != pcrc {
         return err("not a valid bootloader container (BANKCB)");
     }
@@ -258,7 +259,7 @@ pub fn bootloader_identity(boot: &[u8]) -> Option<(String, String)> {
 pub fn config_sys_clk(flash: &[u8]) -> Option<u32> {
     let t = boot_table(flash);
     let e = t.iter().find(|e| e.name == "isd_config.ini")?;
-    let c = flash.get(e.addr as usize..e.addr as usize + e.len as usize)?;
+    let c = flash.get(e.addr as usize..(e.addr as usize).saturating_add(e.len as usize))?;
     const KEY: &[u8] = b"SYS_CLK\0";
     let at = c.windows(KEY.len()).position(|w| w == KEY)? + KEY.len();
     (at + 4 <= c.len()).then(|| u32le(c, at))
@@ -348,7 +349,7 @@ pub fn build_short_boot_area(flash: &[u8], boot: &[u8]) -> Result<Vec<u8>, Forma
 pub fn stored_bootloader(flash: &[u8]) -> Option<Vec<u8>> {
     let t = boot_table(flash);
     let e = t.first()?;
-    if e.name != "uboot.boot" || e.addr as usize != BOOT_AT || BOOT_AT + e.len as usize > flash.len() {
+    if e.name != "uboot.boot" || e.addr as usize != BOOT_AT || BOOT_AT.saturating_add(e.len as usize) > flash.len() {
         return None;
     }
     let s = &flash[BOOT_AT..BOOT_AT + e.len as usize];
