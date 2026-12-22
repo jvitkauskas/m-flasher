@@ -2175,6 +2175,14 @@ fn an_app_file_past_4_gib_has_no_identity() {
 }
 
 #[test]
+fn an_app_file_past_4_gib_fills_the_sector_map() {
+    for (addr, len) in PAST_4_GIB {
+        let map = sector_map(&app_entry_image(addr, len), CHIP_KEY, None);
+        assert_eq!(region_ranges(&map, Region::Firmware), "04-FE", "0x{addr:X}, 0x{len:X}");
+    }
+}
+
+#[test]
 fn a_stored_bootloader_past_4_gib_is_unreadable() {
     for len in [0xFFFF_FF70, 0xFFFF_FFFF] {
         assert_eq!(stored_bootloader(&boot_entry_image(&table_entry("uboot.boot", 0, BOOT_AT as u32, len))), None, "0x{len:X}");
