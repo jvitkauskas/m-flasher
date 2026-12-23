@@ -5,8 +5,8 @@
 //! skipped without it.
 
 use crate::boards::{Analysis, CHIP_KEY, FLASH_SIZE, FM1, SMK37, flash_text};
-use crate::formats::{AppStatus, BOOT_AREA, BOOT_AT, CONFIG_AT, CONFIG_KEY, CONFIG_SIZE, Package, RESOURCE_TYPE, app_files_status, app_table, boot_table, bootloader_identity,
-                     build_boot_area, crc16, enc, stored_bootloader};
+use crate::formats::{AppStatus, BOOT_AREA, BOOT_AT, CONFIG_AT, CONFIG_KEY, CONFIG_SIZE, Package, RESOURCE_TYPE, app_files_status, app_table, bankcb_check, boot_table, bootloader_identity,
+                     build_boot_area, config_sys_clk, crc16, enc, stored_bootloader};
 use crate::jl::Flash;
 use crate::ops::{Error, Plan, Session, bundled_bootloader};
 use crate::scsi::ScsiError;
@@ -2124,4 +2124,86 @@ fn a_unit_without_a_loader_is_not_asked_again() {
     // asking for another tool's loader fails every time: not taken for "none"
     let (_, c) = start(MockRom { fail_online: 4, ..Default::default() });
     assert!(matches!(c, Err(ScsiError::Failed(e)) if e.contains("0xfc0a")));
+}
+
+// ------------------------------------- addresses and lengths near 2^32 ---
+
+/// A 32-byte file table entry with a good head CRC and a data CRC of 0.
+fn table_entry(name: &str, attr: u8, addr: u32, len: u32) -> [u8; 32] {
+    let mut e = [0u8; 32];
+    e[4..8].copy_from_slice(&addr.to_le_bytes());
+    e[8..12].copy_from_slice(&len.to_le_bytes());
+    e[12] = attr;
+    e[16..16 + name.len()].copy_from_slice(name.as_bytes());
+    let crc = crc16(&e[2..]);
+    e[..2].copy_from_slice(&crc.to_le_bytes());
+    e
+}
+
+/// Erased flash whose app table is only app.bin, at `addr` with `len` bytes.
+fn app_entry_image(addr: u32, len: u32) -> Vec<u8> {
+    let mut flash = vec![0xFF; FLASH_SIZE];
+    flash[BOOT_AREA..BOOT_AREA + 32].copy_from_slice(&enc(&table_entry("app.bin", 0x82, addr, len), CHIP_KEY));
+    flash
+}
+
+/// Erased flash whose boot table is only `entry`.
+fn boot_entry_image(entry: &[u8; 32]) -> Vec<u8> {
+    let mut flash = vec![0xFF; FLASH_SIZE];
+    flash[..32].copy_from_slice(&enc(&[0; 32], 0xFFFF)); // zeros: their CRC16 is 0
+    flash[0x20..0x40].copy_from_slice(&enc(entry, 0xFFFF));
+    flash
+}
+
+/// Each sum passes 2^32, where a 32-bit usize would wrap to a small end.
+const PAST_4_GIB: [(u32, u32); 4] =
+    [(0, 0xFFFF_C000), (0, 0xFFFF_FFFF), (0xFFFF_C000, 0x100), (0xFFFF_FF00, 0x100)];
+
+#[test]
+fn an_app_file_past_4_gib_is_damaged() {
+    for (addr, len) in PAST_4_GIB {
+        assert_eq!(app_files_status(&app_entry_image(addr, len), CHIP_KEY), AppStatus::BadCrc, "0x{addr:X}, 0x{len:X}");
+    }
+}
+
+#[test]
+fn an_app_file_past_4_gib_has_no_identity() {
+    for (addr, len) in PAST_4_GIB {
+        let a = Analysis::new(&app_entry_image(addr, len), None, CHIP_KEY);
+        assert_eq!((a.app_status, a.firmware_text.as_str()), (AppStatus::BadCrc, "unknown"), "0x{addr:X}, 0x{len:X}");
+    }
+}
+
+#[test]
+fn an_app_file_past_4_gib_fills_the_sector_map() {
+    for (addr, len) in PAST_4_GIB {
+        let map = sector_map(&app_entry_image(addr, len), CHIP_KEY, None);
+        assert_eq!(region_ranges(&map, Region::Firmware), "04-FE", "0x{addr:X}, 0x{len:X}");
+    }
+}
+
+#[test]
+fn a_stored_bootloader_past_4_gib_is_unreadable() {
+    for len in [0xFFFF_FF70, 0xFFFF_FFFF] {
+        assert_eq!(stored_bootloader(&boot_entry_image(&table_entry("uboot.boot", 0, BOOT_AT as u32, len))), None, "0x{len:X}");
+    }
+}
+
+#[test]
+fn a_bootloader_payload_past_4_gib_is_refused() {
+    let mut boot = [0u8; 64];
+    boot[0] = 1;
+    boot[2] = 0x20;
+    boot[8..12].copy_from_slice(&0xFFFF_FFF0u32.to_le_bytes());
+    let crc = crc16(&boot[..14]);
+    boot[14..16].copy_from_slice(&crc.to_le_bytes());
+    assert!(bankcb_check(&boot).is_err());
+}
+
+#[test]
+fn a_boot_configuration_past_4_gib_has_no_clock() {
+    for (addr, len) in PAST_4_GIB {
+        let flash = boot_entry_image(&table_entry("isd_config.ini", 0, addr, len));
+        assert_eq!(config_sys_clk(&flash), None, "0x{addr:X}, 0x{len:X}");
+    }
 }

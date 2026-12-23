@@ -303,7 +303,7 @@ mod sys {
             reserved: [u8; 64],
         }
 
-        const _: () = assert!(size_of::<ClientInfo>() == 188 && size_of::<PortInfo>() == 168 && size_of::<Subscribe>() == 80);
+        const _: () = assert!(size_of::<ClientInfo>() == 188 && size_of::<PortInfo>() == if cfg!(target_pointer_width = "64") { 168 } else { 164 } && size_of::<Subscribe>() == 80);
 
         const fn ioc(dir: libc::c_ulong, nr: libc::c_ulong, size: usize) -> libc::c_ulong {
             (dir << 30) | ((size as libc::c_ulong) << 16) | (0x53 << 8) | nr
